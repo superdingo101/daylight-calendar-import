@@ -1846,6 +1846,22 @@ class PendingImportStore:
                        for entry in self._hosted_delivery_journal):
                     raise ValueError("hosted delivery already has an ACK obligation")
 
+            def finish_activity(status: str, guidance: str | None = None):
+                # Hosted claims have no pre-created activity ID. Create a
+                # visible terminal record only in this acceptance transaction,
+                # never in a separate pre-parse or pre-ACK write. Acceptance
+                # time matches other hosted review-ready imports.
+                if activity_id is None and hosted_evidence is not None:
+                    identifier, history = self._propose_submission_activity(
+                        source_kind=source_kind,
+                        source_title=source_title,
+                        received_at=datetime.now(UTC),
+                    )
+                    return self._finish_submission(
+                        identifier, status, guidance, activity=history,
+                    )
+                return self._finish_submission(activity_id, status, guidance)
+
             operations = None
             if hosted_operation_id is not None:
                 if self._hosted_writes_closed or self._storage_blocked:
@@ -1870,7 +1886,7 @@ class PendingImportStore:
                     )
                     if activity_id is not None or journal is not None:
                         await self._async_save(
-                            self._items, activity=self._finish_submission(activity_id, "duplicate"),
+                            self._items, activity=finish_activity("duplicate"),
                             source_claims=claims, hosted_operations=operations,
                             hosted_delivery_journal=journal,
                         )
@@ -1944,8 +1960,8 @@ class PendingImportStore:
 
             if not accepted_events:
                 status = "duplicate" if duplicate_events else "no_events"
-                activity = self._finish_submission(
-                    activity_id, status,
+                activity = finish_activity(
+                    status,
                     UNSUPPORTED_RECURRENCE_WARNING
                     if UNSUPPORTED_RECURRENCE_WARNING in warnings else None,
                 )
