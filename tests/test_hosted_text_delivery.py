@@ -202,3 +202,36 @@ async def test_credential_change_after_acceptance_blocks_ack(monkeypatch):
     with pytest.raises(AckDispatchBlocked, match=r"^hosted ACK authority unavailable$"):
         await deliver(store, credentials, transport, delivery, claim=cp)
     assert not transport.calls
+
+
+async def test_no_event_lost_ack_preserves_one_visible_terminal_activity(monkeypatch):
+    from custom_components.daylight_calendar_import.hosted_ack_dispatch import async_dispatch_ack
+
+    backend = FakeStoreBackend()
+    store = make_store(monkeypatch, backend)
+    creds = SimpleNamespace(snapshot=checkpoint())
+    delivery = page()["deliveries"][0]
+
+    async def parse(_source):
+        return SimpleNamespace(events=[], event_assumptions=(), warnings=[]), None
+
+    def check_durable_outcome():
+        assert backend.saved[-1]["activity"][0]["status"] == "no_events"
+        assert backend.saved[-1]["hosted_delivery_journal"][0]["ack_status"] == "pending"
+
+    transport = Transport(error=HostedTransportError("unavailable", retryable=True),
+                          on_call=check_durable_outcome)
+    with pytest.raises(HostedTransportError):
+        await deliver(store, creds, transport, delivery, parse=parse)
+    restarted_backend = FakeStoreBackend(load_result=backend.saved[-1])
+    restarted = make_store(monkeypatch, restarted_backend)
+    await restarted.async_load()
+    before = restarted.list_activity()
+    assert len(before) == 1 and before[0]["status"] == "no_events"
+    entry = restarted.hosted_ack_journal()[0]
+    await async_dispatch_ack(
+        store=restarted, credentials=creds, transport=Transport(),
+        entry=entry, local_config_entry_id="entry",
+    )
+    assert restarted.hosted_ack_journal()[0].ack_status == "confirmed"
+    assert restarted.list_activity() == before

@@ -458,3 +458,50 @@ async def test_recovered_operation_journals_new_delivery_ack_without_duplicate_e
     await restarted.async_load()
     assert len(restarted.list()) == 1
     assert restarted.hosted_ack_journal()[0].evidence == delivery
+    assert [row["status"] for row in restarted.list_activity()] == ["duplicate", "review_ready"]
+
+
+@pytest.mark.parametrize("duplicate", [False, True])
+async def test_hosted_terminal_outcome_visible_in_same_durable_write(monkeypatch, duplicate):
+    backend = FakeStoreBackend()
+    store = make_store(monkeypatch, backend)
+    if duplicate:
+        await store.async_add(source_text="Earlier event", events=[draft()])
+    delivery = page()["deliveries"][0]
+    delivery["source"]["title"] = "Synthetic hosted source"
+    count = len(backend.saved)
+    before = len(store.list_activity())
+
+    async def parse(_source):
+        return SimpleNamespace(
+            events=[draft()] if duplicate else [], event_assumptions=(), warnings=[],
+        ), None
+
+    credentials = SimpleNamespace(snapshot=checkpoint())
+    result = await run(store, credentials, delivery, parse=parse)
+    assert result.pending is None
+    expected = "duplicate" if duplicate else "no_events"
+    assert len(backend.saved) == count + 1
+    saved = backend.saved[-1]
+    assert saved["hosted_delivery_journal"][0]["acceptance_disposition"] == expected
+    assert len(saved["activity"]) == before + 1
+    record = store.list_activity()[0]
+    assert record["status"] == expected
+    assert record["source_kind"] == "email"
+    assert record["source_title"] == "Synthetic hosted source"
+    assert record["created_count"] == record["rejected_count"] == 0
+    assert [step["type"] for step in record["transitions"]] == [
+        "received", "processing", expected,
+    ]
+    assert "manual_source_text" not in record
+    assert "lease_token" not in record
+    restarted = make_store(monkeypatch, FakeStoreBackend(load_result=saved))
+    await restarted.async_load()
+    assert restarted.list_activity()[0] == record
+
+    async def never_parse(_source):
+        pytest.fail("accepted hosted source must never be parsed again")
+
+    with pytest.raises(HostedTextAcceptanceError, match="already accepted"):
+        await run(restarted, credentials, delivery, parse=never_parse)
+    assert len(restarted.list_activity()) == before + 1
