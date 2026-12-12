@@ -490,6 +490,7 @@ test("Cloud mode discloses paused Direct IMAP while retaining its saved settings
 });
 
 test("paid usage loads in the visible settings card without enabling the durable parser", async ({page}) => {
+  await page.clock.install();
   await page.evaluate(() => {
     const fixture = window.hostedFixture;
     fixture.state = {...fixture.state, state:"connected", credential_status:"current",
@@ -511,4 +512,8 @@ test("paid usage loads in the visible settings card without enabling the durable
   await expect(page.getByLabel("API origin", {exact:true})).toBeHidden();
   expect(await summary.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
   expect((await actions(page)).map(call => call.action)).toEqual(["account"]);
+  await page.evaluate(() => { window.hostedFixture.commercialStatus.billing.paid_remaining = 99; });
+  await page.clock.fastForward(5 * 60 * 1000);
+  await expect(summary.getByText("99 of 100 successful parses remaining", {exact:true})).toBeVisible();
+  expect((await actions(page)).map(call => call.action)).toEqual(["account", "account"]);
 });

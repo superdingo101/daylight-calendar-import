@@ -925,8 +925,9 @@ async def test_m5_parse_session_only_wires_durable_journal_with_explicit_opt_in(
 
 
 @pytest.mark.parametrize("failure", [None, "transport", "guard", "invalid"])
+@pytest.mark.parametrize("durable_enabled", [False, True])
 async def test_commercial_account_status_validates_authority_and_public_response(
-    runtime, monkeypatch, failure,
+    runtime, monkeypatch, failure, durable_enabled,
 ):
     from unittest.mock import Mock
     from custom_components.daylight_calendar_import import hosted_runtime as module
@@ -934,7 +935,7 @@ async def test_commercial_account_status_validates_authority_and_public_response
     from custom_components.daylight_calendar_import.providers import ProviderError
 
     r, _ = runtime
-    r._options[module.CONF_HOSTED_PARSE_OPERATIONS] = failure is not None
+    r._options[module.CONF_HOSTED_PARSE_OPERATIONS] = durable_enabled
     value = {
         "schema_version": 2, "parse_operations_v2": True,
         "capabilities": {"managed_ai": True, "new_email_intake": False,
@@ -963,16 +964,16 @@ async def test_commercial_account_status_validates_authority_and_public_response
     if failure is None:
         snapshot = await r.async_account_status()
         assert snapshot["commercial_status"] == value
-        assert "parse_operations_v2" not in snapshot
+        assert snapshot.get("parse_operations_v2", False) is durable_enabled
         assert snapshot["commercial_status"] is not value
         assert token not in str(snapshot)
         assert snapshot == r.snapshot()
         r.pause()
-        assert "commercial_status" not in r.snapshot()
+        assert r.snapshot().get("commercial_status") is None
     else:
         with pytest.raises(HostedRuntimeError, match="^hosted_action_failed$"):
             await r.async_account_status()
-        assert r.snapshot()["commercial_status"] is None
+        assert r.snapshot().get("commercial_status") is None
     session.assert_called_once_with()
     provider._authority.assert_called_once_with()
     get.assert_awaited_once_with("/account", token=token)

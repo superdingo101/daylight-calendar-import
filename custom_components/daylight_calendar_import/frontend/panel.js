@@ -253,6 +253,7 @@ const css = `
   .hosted-subscription h3, .hosted-subscription p { margin: 0 0 6px; }
   .hosted-subscription p:last-child { margin-bottom: 0; }
   .hosted-subscription-status { font-weight: 600; }
+  .hosted-subscription-refresh { padding-inline: 0; text-align: start; }
   .settings-card fieldset {
     min-width: 0;
     margin: 12px 0;

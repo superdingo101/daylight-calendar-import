@@ -33,14 +33,14 @@ const findButton = (root, text) => root.querySelectorAll("button").find(button =
 const event = () => ({preventDefault() {}});
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup(response = snapshot) {
+function setup(response = snapshot, options = {}) {
   const calls = [];
   let handler = async () => response;
   let hass = {user: {id: "owner", is_admin: true}, connection: {connected: true}, callWS: async message => {
     calls.push(message); return handler(message);
   }};
   const busy = [];
-  const settings = new HostedConnectionSettings({getHass: () => hass, onBusy: value => busy.push(value)});
+  const settings = new HostedConnectionSettings({getHass: () => hass, onBusy: value => busy.push(value), ...options});
   return {settings, calls, busy, setHass: value => { hass = value; }, getHass: () => hass,
     setHandler: value => { handler = value; }};
 }
@@ -923,4 +923,35 @@ test("subscription separates status, dates and available allowance by billing st
     if (balance) assert.ok(shown.some(text => text.startsWith(balance)), label);
     if (deadlineLabel) assert.ok(shown.some(text => text.startsWith(deadlineLabel)), label);
   }
+});
+
+test("a successful visible subscription refreshes once per interval and stops on navigation", async () => {
+  const state = {...snapshot, state: "connected", credential_status: "current",
+    credential_expires_at: "2099-01-01T00:00:00Z"};
+  let callback = null, cancelled = false, remaining = 100;
+  const {settings, calls, setHandler} = setup(state, {
+    schedule: (work, delay) => {
+      assert.equal(delay, 5 * 60 * 1000);
+      callback = work;
+      return 1;
+    },
+    cancel: () => { cancelled = true; },
+  });
+  setHandler(async message => message.action === "account" ? {...state, commercial_status: {
+    billing: {state: "active", paid_remaining: remaining, period_ends_at: "2098-01-11T00:00:00Z"},
+  }} : state);
+  await settings.load("entry-1");
+  await flush();
+  assert.ok(texts(settings.element).includes("100 of 100 successful parses remaining"));
+  assert.ok(findButton(settings.element, "Refresh subscription"));
+  remaining = 99;
+  callback();
+  await flush();
+  assert.ok(texts(settings.element).includes("99 of 100 successful parses remaining"));
+  assert.equal(calls.filter(message => message.action === "account").length, 2);
+  settings.clear();
+  assert.equal(cancelled, true);
+  callback();
+  await flush();
+  assert.equal(calls.filter(message => message.action === "account").length, 2);
 });

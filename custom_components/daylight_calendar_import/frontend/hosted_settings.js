@@ -184,6 +184,8 @@ function checkbox(name, text) {
   return {label, input};
 }
 
+const ACCOUNT_REFRESH_MS = 5 * 60 * 1000;
+
 function accountKey(state) {
   if (!state?.configured || !["connected", "previous_retained"].includes(state.state) ||
       !["current", "overlap"].includes(state.credential_status) ||
@@ -238,6 +240,7 @@ export class HostedConnectionSettings {
     this.snapshot = null;
     this.accountView = null;
     this.accountRequest = null;
+    this.accountTimer = null;
     this.pairing = null;
     this.error = null;
     this.session = null;
@@ -304,8 +307,7 @@ export class HostedConnectionSettings {
     this.entryId = null;
     this.loaded = false;
     this.snapshot = null;
-    this.accountView = null;
-    this.accountRequest = null;
+    this._clearAccount();
     this.pairing = null;
     this.error = null;
     const wasBusy = this.busy;
@@ -332,8 +334,7 @@ export class HostedConnectionSettings {
     } catch {
       if (!this.syncSession() || generation !== this.generation) return;
       this.snapshot = null;
-      this.accountView = null;
-      this.accountRequest = null;
+      this._clearAccount();
       this.error = "Could not load the Daylight connection. Refresh to check its current state.";
     }
     if (generation === this.generation) {
@@ -342,15 +343,36 @@ export class HostedConnectionSettings {
     }
   }
 
+  _cancelAccountTimer() {
+    if (this.accountTimer !== null) this.cancel(this.accountTimer);
+    this.accountTimer = null;
+  }
+
+  _clearAccount() {
+    this._cancelAccountTimer();
+    this.accountRequest = null;
+    this.accountView = null;
+  }
+
+  _scheduleAccountRefresh(key) {
+    this.accountTimer = this.schedule(() => {
+      this.accountTimer = null;
+      if (!this.syncSession() || accountKey(this.snapshot) !== key) return;
+      if (document.hidden || this.busy) this._scheduleAccountRefresh(key);
+      else void this._loadAccount({refresh: true});
+    }, ACCOUNT_REFRESH_MS);
+    this.accountTimer?.unref?.();
+  }
+
   async _loadAccount({refresh = false} = {}) {
     if (!this.syncSession() || this.busy) return;
     const key = accountKey(this.snapshot);
     if (!key) {
-      this.accountRequest = null;
-      this.accountView = null;
+      this._clearAccount();
       return;
     }
     if (this.accountRequest?.key === key || (!refresh && this.accountView?.key === key)) return;
+    this._cancelAccountTimer();
     const request = {key, entryId: this.entryId};
     this.accountRequest = request;
     const prior = this.accountView?.key === key ? this.accountView.status : null;
@@ -369,6 +391,7 @@ export class HostedConnectionSettings {
     this.accountRequest = null;
     if (this.entryId !== request.entryId || accountKey(this.snapshot) !== key) return;
     this.accountView = {key, status: status || prior, loading: false, stale: !status && Boolean(prior)};
+    if (status) this._scheduleAccountRefresh(key);
     this._renderPreservingDraft();
   }
 
@@ -376,10 +399,7 @@ export class HostedConnectionSettings {
     if (!this.syncSession() || this.busy || !this.snapshot) return;
     const draft = preserveDraft ? this._captureDraft() : null;
     const previousState = this.snapshot.state;
-    if (["connect", "reconnect", "disconnect", "configure"].includes(action)) {
-      this.accountRequest = null;
-      this.accountView = null;
-    }
+    if (["connect", "reconnect", "disconnect", "configure"].includes(action)) this._clearAccount();
     if (Object.hasOwn(this.snapshot, "commercial_status")) {
       this.snapshot = {...this.snapshot, commercial_status: null};
     }
@@ -602,8 +622,9 @@ export class HostedConnectionSettings {
       ].filter(([key]) => capabilities?.[key] === false).map(([, label]) => label);
       if (limited.length) live.append(node("p", `Currently unavailable: ${limited.join(", ")}.`, "settings-help"));
     }
-    if (!view.loading && (!view.status || view.stale)) {
-      const retry = node("button", "Retry subscription status");
+    if (!view.loading) {
+      const retry = node("button", view.status && !view.stale ? "Refresh subscription" : "Retry subscription status",
+        "hosted-subscription-refresh");
       retry.type = "button";
       retry.disabled = this.busy;
       retry.addEventListener("click", () => void this._loadAccount({refresh: true}));
