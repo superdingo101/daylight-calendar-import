@@ -934,7 +934,7 @@ async def test_commercial_account_status_validates_authority_and_public_response
     from custom_components.daylight_calendar_import.providers import ProviderError
 
     r, _ = runtime
-    r._options[module.CONF_HOSTED_PARSE_OPERATIONS] = True
+    r._options[module.CONF_HOSTED_PARSE_OPERATIONS] = failure is not None
     value = {
         "schema_version": 2, "parse_operations_v2": True,
         "capabilities": {"managed_ai": True, "new_email_intake": False,
@@ -963,11 +963,12 @@ async def test_commercial_account_status_validates_authority_and_public_response
     if failure is None:
         snapshot = await r.async_account_status()
         assert snapshot["commercial_status"] == value
+        assert "parse_operations_v2" not in snapshot
         assert snapshot["commercial_status"] is not value
         assert token not in str(snapshot)
         assert snapshot == r.snapshot()
         r.pause()
-        assert r.snapshot()["commercial_status"] is None
+        assert "commercial_status" not in r.snapshot()
     else:
         with pytest.raises(HostedRuntimeError, match="^hosted_action_failed$"):
             await r.async_account_status()

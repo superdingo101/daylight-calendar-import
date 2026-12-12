@@ -202,8 +202,11 @@ class HostedConnectionRuntime:
             "credential_status": self._state.credential_status,
             "credential_expires_at": self._state.credential_expires_at,
             "account_url": self._state.account_url,
-            **({"parse_operations_v2": True, "commercial_status": self._commercial_status}
+            **({"parse_operations_v2": True}
                if self._options.get(CONF_HOSTED_PARSE_OPERATIONS) is True else {}),
+            **({"commercial_status": self._commercial_status}
+               if (self._options.get(CONF_HOSTED_PARSE_OPERATIONS) is True
+                   or self._commercial_status is not None) else {}),
         }
 
     def parse_session(self, *, delivery_owner: bool = False) -> tuple[ParserProvider, Callable[[], None]]:

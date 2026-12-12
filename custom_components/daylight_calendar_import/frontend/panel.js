@@ -242,6 +242,17 @@ const css = `
     background: var(--card-background-color);
   }
   .settings-card + .settings-card { margin-top: 16px; }
+  .hosted-subscription {
+    min-width: 0;
+    padding: 12px 14px;
+    margin: 12px 0;
+    border: 1px solid var(--divider-color);
+    border-radius: 12px;
+    overflow-wrap: anywhere;
+  }
+  .hosted-subscription h3, .hosted-subscription p { margin: 0 0 6px; }
+  .hosted-subscription p:last-child { margin-bottom: 0; }
+  .hosted-subscription-status { font-weight: 600; }
   .settings-card fieldset {
     min-width: 0;
     margin: 12px 0;
