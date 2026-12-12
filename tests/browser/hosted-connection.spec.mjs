@@ -35,7 +35,7 @@ test.beforeEach(async ({page}) => {
       api_origin: "https://api.example.test", account_origin: "https://account.example.test",
       account_url: null, state: "disconnected", credential_status: null, credential_expires_at: null};
     const instructions = {user_code: code, verification_uri: "https://account.example.test/connect",
-      expires_at: "2026-12-01T00:10:00Z", poll_interval_seconds: 5};
+      expires_at: "2099-01-01T00:10:00Z", poll_interval_seconds: 5};
     const fixture = window.hostedFixture = {calls: [], state, hold: false, malformed: false, release: null};
     const connection = {connected: true, subscribeMessage: async (callback, message) => {
       fixture.subscriber = callback;
@@ -66,6 +66,9 @@ test.beforeEach(async ({page}) => {
         return structuredClone(fixture.state);
       }
       if (call.type.endsWith("/action")) {
+        if (call.action === "account" && fixture.commercialStatus) {
+          return {...fixture.state, commercial_status: fixture.commercialStatus};
+        }
         if (call.action === "reconnect" && fixture.pristine) {
           fixture.state = {...fixture.state, state: "first_connection_required"};
           return structuredClone(fixture.state);
@@ -484,4 +487,28 @@ test("Cloud mode discloses paused Direct IMAP while retaining its saved settings
   await expect(page.getByRole("status").filter({hasText: "Direct IMAP is paused"})).toBeVisible();
   await expect(page.getByLabel("Enable Direct IMAP ingestion", {exact: true})).toBeChecked();
   await expect(page.getByLabel("IMAP host", {exact: true})).toHaveValue("imap.example.test");
+});
+
+test("paid usage loads in the visible settings card without enabling the durable parser", async ({page}) => {
+  await page.evaluate(() => {
+    const fixture = window.hostedFixture;
+    fixture.state = {...fixture.state, state:"connected", credential_status:"current",
+      credential_expires_at:"2099-01-01T00:00:00Z", account_url:"https://account.example.test/account"};
+    fixture.commercialStatus = {
+      billing:{state:"active",trial_remaining:20,paid_remaining:100,period_ends_at:"2098-01-11T14:26:13Z"},
+      capabilities:{managed_ai:false,new_email_intake:false,accepted_source_drain:true},
+    };
+  });
+  await page.getByRole("navigation", {name:"Daylight views"})
+    .getByRole("button", {name:"Settings",exact:true}).click();
+  await sections(page).getByRole("button", {name:"Daylight Cloud",exact:true}).click();
+  const summary = page.locator(".hosted-subscription");
+  await expect(summary.getByRole("heading", {name:"Subscription and usage"})).toBeVisible();
+  await expect(summary.getByText("Paid plan active", {exact:true})).toBeVisible();
+  await expect(summary.getByText("100 of 100 successful parses remaining", {exact:true})).toBeVisible();
+  await expect(summary.getByText(/Allowance resets/)).toBeVisible();
+  await expect(summary.getByText("Currently unavailable: Managed AI, New email forwarding.")).toBeVisible();
+  await expect(page.getByLabel("API origin", {exact:true})).toBeHidden();
+  expect(await summary.evaluate(element => element.scrollWidth <= element.clientWidth)).toBe(true);
+  expect((await actions(page)).map(call => call.action)).toEqual(["account"]);
 });
