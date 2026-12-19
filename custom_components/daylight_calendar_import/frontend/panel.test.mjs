@@ -6174,7 +6174,7 @@ test("hosted settings load only in their native tab and clear approval on naviga
     account_origin: "https://account.example.test", account_url: null, state: "disconnected",
     credential_status: null, credential_expires_at: null};
   const pairing = {user_code: "ABCD1234EFGH", verification_uri: "https://account.example.test/connect",
-    expires_at: "2026-12-01T00:10:00Z", poll_interval_seconds: 5};
+    expires_at: "2099-01-01T00:10:00Z", poll_interval_seconds: 5};
   const hass = {user: {id: "owner", is_admin: true}, connection: {connected: true}, states: {}, callWS: async message => {
     calls.push(message);
     if (message.type === "daylight_calendar_import/settings/get") return general;

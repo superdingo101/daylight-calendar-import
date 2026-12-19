@@ -27,20 +27,20 @@ const snapshot = {
   state: "disconnected", credential_status: null, credential_expires_at: null,
 };
 const pairing = {user_code: "ABCD1234EFGH", verification_uri: "https://account.example.test/connect",
-  expires_at: "2026-12-01T00:10:00Z", poll_interval_seconds: 5};
+  expires_at: "2099-01-01T00:10:00Z", poll_interval_seconds: 5};
 const texts = root => [root.textContent || "", ...root.children.flatMap(texts)];
 const findButton = (root, text) => root.querySelectorAll("button").find(button => button.textContent === text);
 const event = () => ({preventDefault() {}});
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-function setup(response = snapshot) {
+function setup(response = snapshot, options = {}) {
   const calls = [];
   let handler = async () => response;
   let hass = {user: {id: "owner", is_admin: true}, connection: {connected: true}, callWS: async message => {
     calls.push(message); return handler(message);
   }};
   const busy = [];
-  const settings = new HostedConnectionSettings({getHass: () => hass, onBusy: value => busy.push(value)});
+  const settings = new HostedConnectionSettings({getHass: () => hass, onBusy: value => busy.push(value), ...options});
   return {settings, calls, busy, setHass: value => { hass = value; }, getHass: () => hass,
     setHandler: value => { handler = value; }};
 }
@@ -834,36 +834,124 @@ test("retrying an uncertain delivery requires deliberate confirmation", async ()
   assert.equal(calls[0].action, "retry_delivery");
 });
 
-test("durable parsing is explicit and displays trusted account status", async () => {
-  const status = {...snapshot, state: "connected", credential_status: "current",
+test("paid subscription automatically loads without enabling the durable parser", async () => {
+  const state = {...snapshot, state: "connected", credential_status: "current",
     credential_expires_at: "2099-01-01T00:00:00Z"};
-  const {settings, calls, setHandler} = setup(status);
+  const commercial_status = {billing: {state: "active", trial_remaining: 20, paid_remaining: 100,
+    trial_ends_at: "2098-01-03T00:00:00Z", period_ends_at: "2098-01-11T14:26:13Z", grace_ends_at: null},
+    capabilities: {managed_ai: false, new_email_intake: false, accepted_source_drain: true},
+    drain_cutoff_at: "2098-01-11T14:26:13Z", account_url: "https://account.example.test/account"};
+  const {settings, calls, setHandler} = setup(state);
+  let release;
+  setHandler(async message => message.action === "account"
+    ? new Promise(resolve => { release = resolve; }) : state);
   await settings.load("entry-1");
-  assert.ok(findButton(settings.element, "Enable durable managed parsing"));
-  setHandler(async () => ({...status, parse_operations_v2: true, commercial_status: null}));
-  findButton(settings.element, "Enable durable managed parsing").click();
-  await flush(); await flush();
-  assert.equal(calls.at(-1).parse_operations_v2, true);
-  assert.ok(findButton(settings.element, "Refresh allowance and access"));
-  const commercial_status = {billing: {state: "trial", trial_remaining: 12, paid_remaining: 0,
-    trial_ends_at: "2099-01-01T00:00:00Z", period_ends_at: null, grace_ends_at: null},
-    capabilities: {managed_ai: false, new_email_intake: true, accepted_source_drain: true},
-    drain_cutoff_at: "2099-01-01T00:00:00Z",
-    account_url: "https://account.example.test/account"};
-  setHandler(async () => ({...status, parse_operations_v2: true, commercial_status}));
-  findButton(settings.element, "Refresh allowance and access").click();
-  await flush(); await flush();
-  assert.equal(calls.at(-1).action, "account");
-  assert.ok(texts(settings.element).some(text => text.includes("Trial: 12/20")));
-  for (const expected of ["Managed AI parsing: Unavailable.", "New hosted email intake: Available.", "Accepted-source delivery: Available.", "Accepted-source cutoff: 2099-01-01T00:00:00Z"]) {
+  assert.equal(calls.filter(message => message.action === "account").length, 1);
+  await settings._refreshAutomatic();
+  assert.equal(calls.filter(message => message.action === "account").length, 1);
+  assert.ok(texts(settings.element).includes("Loading subscription…"));
+  release({...state, commercial_status});
+  await flush();
+  for (const expected of ["Paid plan active", "100 of 100 successful parses remaining",
+    "Currently unavailable: Managed AI, New email forwarding."]) {
     assert.ok(texts(settings.element).includes(expected), expected);
   }
-  assert.ok(texts(settings.element).some(text => text.includes("configured BYO AI Task")));
-  assert.equal(settings.element.querySelectorAll("a").find(a => a.textContent === "Manage Daylight account and billing").href,
-    "https://account.example.test/account");
+  assert.ok(texts(settings.element).some(text => text.startsWith("Allowance resets")));
+  assert.ok(!texts(settings.element).some(text => text.includes("20 of 20")));
+  assert.ok(findButton(settings.element, "Enable durable managed parsing"));
+  assert.ok(calls.every(message => message.action === undefined || message.action === "account"));
+
   setHandler(async () => { throw new Error("service unavailable"); });
-  findButton(settings.element, "Refresh allowance and access").click();
-  await flush(); await flush();
-  assert.ok(!texts(settings.element).some(text => text.includes("Trial: 12/20")));
-  assert.ok(!texts(settings.element).some(text => text.includes("Managed AI parsing:")));
+  await settings._loadAccount({refresh: true});
+  assert.ok(texts(settings.element).includes("Could not refresh. Showing the last known status."));
+  assert.ok(texts(settings.element).includes("100 of 100 successful parses remaining"));
+  assert.ok(!texts(settings.element).some(text => text.startsWith("Currently unavailable")));
+  assert.ok(findButton(settings.element, "Retry subscription status"));
+  settings.clear();
+  assert.ok(!texts(settings.element).includes("100 of 100 successful parses remaining"));
+});
+
+test("subscription fetch failures are retryable and late results cannot cross entries", async () => {
+  const state = {...snapshot, state: "connected", credential_status: "current",
+    credential_expires_at: "2099-01-01T00:00:00Z"};
+  const {settings, calls, setHandler} = setup(state);
+  setHandler(async message => {
+    if (message.action === "account") throw new Error("unavailable");
+    return state;
+  });
+  await settings.load("entry-1");
+  await flush();
+  assert.ok(texts(settings.element).includes("Subscription status unavailable"));
+  let release;
+  setHandler(async message => message.action === "account"
+    ? new Promise(resolve => { release = resolve; }) : {...snapshot, entry_id: message.entry_id});
+  findButton(settings.element, "Retry subscription status").click();
+  await flush();
+  assert.equal(calls.filter(message => message.action === "account").length, 2);
+  await settings.load("entry-2");
+  release({...state, commercial_status: {billing: {state: "active"}}});
+  await flush();
+  assert.ok(texts(settings.element).includes("Subscription details are available after the connection is verified."));
+  assert.ok(!texts(settings.element).includes("Invitation-only alpha active"));
+});
+
+test("subscription separates status, dates and available allowance by billing state", async () => {
+  const state = {...snapshot, state: "connected", credential_status: "current",
+    credential_expires_at: "2099-01-01T00:00:00Z"};
+  const date = "2098-01-10T00:00:00Z";
+  for (const [billing, label, deadlineLabel, balance] of [
+    [{state:"active"}, "Invitation-only alpha active", "Alpha access ends", null],
+    [{state:"capped"}, "Invitation-only alpha · Allowance used", "Alpha access ends", null],
+    [{state:"trial",trial_ends_at:date,trial_remaining:12}, "Trial active", "Trial ends", "12 of 20"],
+    [{state:"grace",period_ends_at:date,grace_ends_at:date,paid_remaining:36},
+      "Payment needs attention", "Payment grace ends", "36 of 100"],
+    [{state:"active",period_ends_at:date,cancel_at_period_end:true,paid_remaining:86},
+      "Paid plan ends this period", "Access ends", "86 of 100"],
+    [{state:"drain",period_ends_at:date,paid_remaining:36}, "Paid plan ended", "Access ended", null],
+    [{state:"expired",trial_ends_at:date,trial_remaining:12}, "Trial ended", "Access ended", null],
+    [{state:"incomplete"}, "Subscription awaiting payment", null, null],
+    [{state:"unavailable"}, "No active plan", null, null],
+  ]) {
+    const {settings, setHandler} = setup(state);
+    setHandler(async message => message.action === "account"
+      ? {...state, commercial_status: {billing, drain_cutoff_at:date}} : state);
+    await settings.load("entry-1");
+    await flush();
+    const shown = texts(settings.element);
+    assert.ok(shown.includes(label), label);
+    assert.equal(shown.some(text => text.includes("successful parses remaining")), Boolean(balance), label);
+    if (balance) assert.ok(shown.some(text => text.startsWith(balance)), label);
+    if (deadlineLabel) assert.ok(shown.some(text => text.startsWith(deadlineLabel)), label);
+  }
+});
+
+test("a successful visible subscription refreshes once per interval and stops on navigation", async () => {
+  const state = {...snapshot, state: "connected", credential_status: "current",
+    credential_expires_at: "2099-01-01T00:00:00Z"};
+  let callback = null, cancelled = false, remaining = 100;
+  const {settings, calls, setHandler} = setup(state, {
+    schedule: (work, delay) => {
+      assert.equal(delay, 5 * 60 * 1000);
+      callback = work;
+      return 1;
+    },
+    cancel: () => { cancelled = true; },
+  });
+  setHandler(async message => message.action === "account" ? {...state, commercial_status: {
+    billing: {state: "active", paid_remaining: remaining, period_ends_at: "2098-01-11T00:00:00Z"},
+  }} : state);
+  await settings.load("entry-1");
+  await flush();
+  assert.ok(texts(settings.element).includes("100 of 100 successful parses remaining"));
+  assert.ok(findButton(settings.element, "Refresh subscription"));
+  remaining = 99;
+  callback();
+  await flush();
+  assert.ok(texts(settings.element).includes("99 of 100 successful parses remaining"));
+  assert.equal(calls.filter(message => message.action === "account").length, 2);
+  settings.clear();
+  assert.equal(cancelled, true);
+  callback();
+  await flush();
+  assert.equal(calls.filter(message => message.action === "account").length, 2);
 });

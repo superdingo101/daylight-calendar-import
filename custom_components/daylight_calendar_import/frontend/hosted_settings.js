@@ -184,6 +184,40 @@ function checkbox(name, text) {
   return {label, input};
 }
 
+const ACCOUNT_REFRESH_MS = 5 * 60 * 1000;
+
+function accountKey(state) {
+  if (!state?.configured || !["connected", "previous_retained"].includes(state.state) ||
+      !["current", "overlap"].includes(state.credential_status) ||
+      !deadline(state.credential_expires_at) || Date.parse(state.credential_expires_at) <= Date.now()) return null;
+  return JSON.stringify([state.api_origin, state.account_origin, state.credential_expires_at]);
+}
+
+function subscriptionSummary(status) {
+  const billing = status?.billing;
+  if (!billing) return {label: "Subscription status unavailable"};
+  const paid = Boolean(billing.period_ends_at);
+  const trial = billing.state === "trial" || !paid && Boolean(billing.trial_ends_at);
+  const plan = paid ? "Paid plan" : trial ? "Trial" : "Invitation-only alpha";
+  if (billing.state === "unavailable") return {label: "No active plan"};
+  if (billing.state === "incomplete") return {label: "Subscription awaiting payment"};
+  const ended = ["expired", "drain"].includes(billing.state);
+  const grace = billing.state === "grace";
+  const cancelled = billing.state === "cancelled" || billing.cancel_at_period_end;
+  const label = ended ? `${plan} ended` : grace ? "Payment needs attention" :
+    cancelled ? `${plan} ends this period` : billing.state === "capped" ? `${plan} · Allowance used` :
+      `${plan} active`;
+  const remaining = !ended && (paid || trial)
+    ? `${paid ? billing.paid_remaining : billing.trial_remaining} of ${paid ? 100 : 20} successful parses remaining`
+    : null;
+  const cutoff = status.drain_cutoff_at || (paid ? billing.period_ends_at : billing.trial_ends_at);
+  const date = ended || cancelled ? cutoff : grace ? billing.grace_ends_at
+    : paid ? billing.period_ends_at : billing.trial_ends_at || cutoff;
+  const dateLabel = ended ? "Access ended" : cancelled ? "Access ends" : grace ? "Payment grace ends"
+    : paid ? "Allowance resets" : trial ? "Trial ends" : "Alpha access ends";
+  return {label, remaining, date, dateLabel};
+}
+
 export class HostedConnectionSettings {
   constructor({getHass, onBusy = () => {}, schedule = (callback, delay) => setTimeout(callback, delay), cancel = timer => clearTimeout(timer)}) {
     this.getHass = getHass;
@@ -204,6 +238,9 @@ export class HostedConnectionSettings {
     this.busy = false;
     this.notifyBusy = false;
     this.snapshot = null;
+    this.accountView = null;
+    this.accountRequest = null;
+    this.accountTimer = null;
     this.pairing = null;
     this.error = null;
     this.session = null;
@@ -270,6 +307,7 @@ export class HostedConnectionSettings {
     this.entryId = null;
     this.loaded = false;
     this.snapshot = null;
+    this._clearAccount();
     this.pairing = null;
     this.error = null;
     const wasBusy = this.busy;
@@ -296,15 +334,72 @@ export class HostedConnectionSettings {
     } catch {
       if (!this.syncSession() || generation !== this.generation) return;
       this.snapshot = null;
+      this._clearAccount();
       this.error = "Could not load the Daylight connection. Refresh to check its current state.";
     }
-    if (generation === this.generation) { this.render(); this._guide(); }
+    if (generation === this.generation) {
+      this.render(); this._guide();
+      void this._loadAccount();
+    }
+  }
+
+  _cancelAccountTimer() {
+    if (this.accountTimer !== null) this.cancel(this.accountTimer);
+    this.accountTimer = null;
+  }
+
+  _clearAccount() {
+    this._cancelAccountTimer();
+    this.accountRequest = null;
+    this.accountView = null;
+  }
+
+  _scheduleAccountRefresh(key) {
+    this.accountTimer = this.schedule(() => {
+      this.accountTimer = null;
+      if (!this.syncSession() || accountKey(this.snapshot) !== key) return;
+      if (document.hidden || this.busy) this._scheduleAccountRefresh(key);
+      else void this._loadAccount({refresh: true});
+    }, ACCOUNT_REFRESH_MS);
+    this.accountTimer?.unref?.();
+  }
+
+  async _loadAccount({refresh = false} = {}) {
+    if (!this.syncSession() || this.busy) return;
+    const key = accountKey(this.snapshot);
+    if (!key) {
+      this._clearAccount();
+      return;
+    }
+    if (this.accountRequest?.key === key || (!refresh && this.accountView?.key === key)) return;
+    this._cancelAccountTimer();
+    const request = {key, entryId: this.entryId};
+    this.accountRequest = request;
+    const prior = this.accountView?.key === key ? this.accountView.status : null;
+    this.accountView = {key, status: prior, loading: true, stale: Boolean(prior)};
+    this._renderPreservingDraft();
+    let status = null;
+    try {
+      const result = await runHostedAction(this.getHass(), request.entryId, "account");
+      if (accountKey(result) === key && result.commercial_status?.billing) {
+        status = result.commercial_status;
+      }
+    } catch {
+      // A previously verified value is shown with a stale label and no available capability claims.
+    }
+    if (!this.syncSession() || this.accountRequest !== request) return;
+    this.accountRequest = null;
+    if (this.entryId !== request.entryId || accountKey(this.snapshot) !== key) return;
+    this.accountView = {key, status: status || prior, loading: false, stale: !status && Boolean(prior)};
+    if (status) this._scheduleAccountRefresh(key);
+    this._renderPreservingDraft();
   }
 
   async submit(action, input = {}, {preserveDraft = false} = {}) {
     if (!this.syncSession() || this.busy || !this.snapshot) return;
     const draft = preserveDraft ? this._captureDraft() : null;
     const previousState = this.snapshot.state;
+    if (["connect", "reconnect", "disconnect", "configure"].includes(action)) this._clearAccount();
     if (Object.hasOwn(this.snapshot, "commercial_status")) {
       this.snapshot = {...this.snapshot, commercial_status: null};
     }
@@ -351,6 +446,7 @@ export class HostedConnectionSettings {
         if (draft) this._restoreDraft(draft);
         this.element.querySelector("[role=alert]")?.focus();
         this._guide();
+        void this._loadAccount();
       }
     }
   }
@@ -442,6 +538,7 @@ export class HostedConnectionSettings {
         this.render();
         this._restoreDraft(draft);
       }
+      void this._loadAccount();
     } catch {
       // Keep explicit recovery controls available after a dropped invalidation.
     }
@@ -490,6 +587,52 @@ export class HostedConnectionSettings {
     if (draft) this._restoreDraft(draft);
   }
 
+  _subscription(state) {
+    const section = node("div", "", "hosted-subscription");
+    section.append(node("h3", "Subscription and usage"));
+    const key = accountKey(state);
+    if (!key) {
+      section.append(node("p", "Subscription details are available after the connection is verified."));
+      return section;
+    }
+    const view = this.accountView?.key === key ? this.accountView : null;
+    const live = node("div");
+    live.setAttribute("role", "status");
+    section.append(live);
+    if (!view || view.loading && !view.status) {
+      live.append(node("p", "Loading subscription…"));
+      return section;
+    }
+    const summary = subscriptionSummary(view.status);
+    live.append(node("p", summary.label, "hosted-subscription-status"));
+    if (summary.remaining) live.append(node("p", summary.remaining));
+    if (summary.date && deadline(summary.date)) {
+      const time = new Date(summary.date).toLocaleString(undefined, {dateStyle: "medium", timeStyle: "medium"});
+      live.append(node("p", `${summary.dateLabel} · ${time}`));
+    }
+    if (view.stale) {
+      live.append(node("p", view.loading ? "Updating · Showing the last known status." :
+        "Could not refresh. Showing the last known status.", "settings-help"));
+    } else if (view.status) {
+      const capabilities = view.status.capabilities;
+      const limited = [
+        ["managed_ai", "Managed AI"],
+        ["new_email_intake", "New email forwarding"],
+        ["accepted_source_drain", "Delivery of accepted email"],
+      ].filter(([key]) => capabilities?.[key] === false).map(([, label]) => label);
+      if (limited.length) live.append(node("p", `Currently unavailable: ${limited.join(", ")}.`, "settings-help"));
+    }
+    if (!view.loading) {
+      const retry = node("button", view.status && !view.stale ? "Refresh subscription" : "Retry subscription status",
+        "hosted-subscription-refresh");
+      retry.type = "button";
+      retry.disabled = this.busy;
+      retry.addEventListener("click", () => void this._loadAccount({refresh: true}));
+      section.append(retry);
+    }
+    return section;
+  }
+
   render() {
     const section = this.element;
     const title = node("h2", "Daylight connection");
@@ -515,7 +658,7 @@ export class HostedConnectionSettings {
     status.setAttribute("role", "status");
     section.append(status);
     if (state.credential_expires_at) section.append(node("p", `Connection verified · Credential expires ${new Date(state.credential_expires_at).toLocaleDateString(undefined, {year: "numeric", month: "long", day: "numeric"})}`));
-    section.append(node("p", "Hosted processing and email availability depend on your account and installation access.", "settings-help"));
+    if (state.configured) section.append(this._subscription(state));
     const advanced = node("details");
     advanced.open = this.advancedOpen;
     advanced.append(node("summary", "Advanced settings & troubleshooting"));
@@ -577,37 +720,6 @@ export class HostedConnectionSettings {
           api_origin: state.api_origin, account_origin: state.account_origin, parse_operations_v2: true,
         }));
         commercial.append(enable);
-      } else {
-        const refresh = node("button", "Refresh allowance and access");
-        refresh.type = "button";
-        refresh.disabled = this.busy;
-        refresh.addEventListener("click", () => void this.submit("account"));
-        commercial.append(refresh);
-        const status = state.commercial_status;
-        if (status?.billing) {
-          const billing = status.billing;
-          commercial.append(node("p", `Access: ${billing.state}. Trial: ${billing.trial_remaining}/20. Paid: ${billing.paid_remaining}/100 remaining.`));
-          const capabilities = status.capabilities;
-          for (const [key, label] of [["managed_ai", "Managed AI parsing"], ["new_email_intake", "New hosted email intake"], ["accepted_source_drain", "Accepted-source delivery"]]) {
-            const available = capabilities?.[key];
-            commercial.append(node("p", `${label}: ${available === true ? "Available" : available === false ? "Unavailable" : "Unknown"}.`));
-          }
-          if (capabilities?.managed_ai === false && capabilities?.accepted_source_drain === true) {
-            commercial.append(node("p", "You can process eligible hosted emails with a configured BYO AI Task. Changing the selected parser is an explicit setting."));
-          }
-          if (status.drain_cutoff_at) commercial.append(node("p", `Accepted-source cutoff: ${status.drain_cutoff_at}`));
-          if (billing.cancel_at_period_end) commercial.append(node("p", "Subscription cancellation is scheduled for the end of the paid period."));
-          for (const [key, label] of [["trial_ends_at", "Trial deadline"], ["period_ends_at", "Allowance resets"], ["grace_ends_at", "Payment grace ends"]]) {
-            if (billing[key]) commercial.append(node("p", `${label}: ${billing[key]}`));
-          }
-          if (trustedAccountLink(status.account_url, state.account_origin)) {
-            const link = node("a", "Manage Daylight account and billing");
-            link.href = status.account_url;
-            link.target = "_blank";
-            link.rel = "noopener noreferrer";
-            commercial.append(link);
-          }
-        }
       }
       diagnostics.append(commercial);
     }
