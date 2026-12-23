@@ -4,6 +4,9 @@ pytest>=8.0
 pytest-asyncio>=0.24
 pytest-cov>=6.0
 pytest-homeassistant-custom-component>=0.13.0
+# The HA 2026.9 test fixture patches habluetooth.util.recover_adapter, removed in 10.0.
+# Keep the last known-good version until the test framework is migrated (issue #300).
+habluetooth==9.0.0
 hypothesis>=6.168.1,<7
 mutmut==3.8.0
 platformdirs==4.13.3
