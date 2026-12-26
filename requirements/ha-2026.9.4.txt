@@ -174,7 +174,7 @@ grpcio==1.86.1
     # via hass-nabucasa
 h11==0.16.0
     # via httpcore
-habluetooth==9.0.0
+habluetooth==6.26.11
     # via
     #   -r requirements/ha-2026.9.4.in
     #   home-assistant-bluetooth

@@ -2,6 +2,7 @@
 
 import json
 from importlib.metadata import version
+from importlib.resources import files
 from pathlib import Path
 
 from homeassistant.helpers.storage import Store
@@ -14,6 +15,10 @@ async def test_framework_preflight(hass, hass_storage):
     ha_version = version("homeassistant")
     if OFFICIAL_FRAMEWORK:
         assert version("pytest-homeassistant") == ha_version
+    bluetooth_manifest = json.loads(
+        files("homeassistant").joinpath("components/bluetooth/manifest.json").read_text()
+    )
+    assert f"habluetooth=={version('habluetooth')}" in bluetooth_manifest["requirements"]
     entry = MockConfigEntry(domain="daylight_calendar_import", data={})
     entry.add_to_hass(hass)
     assert hass.config_entries.async_get_entry(entry.entry_id) is entry

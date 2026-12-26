@@ -34,9 +34,10 @@ component manifest dependencies. The official framework still patches
 `habluetooth.util.recover_adapter`, removed in habluetooth 10. Its
 `bluetooth` extra explicitly supplies the compatible dependency set, rather
 than pinning an arbitrary older version globally. HA versions predating the
-official package use the matching legacy framework release and a scoped
-known-compatible Bluetooth dependency. Do not remove the constraint without
-executing the fixture preflight. No production Bluetooth behavior is changed.
+official package use the matching legacy framework release and the exact
+Bluetooth dependency declared by that HA release’s Bluetooth manifest. The
+preflight verifies that installed habluetooth matches that manifest on every
+profile, then runs the HA fixtures. No production Bluetooth behavior is changed.
 
 `tests/ha_compat.py` selects the installed framework; the official
 framework uses isolated real serialized storage through the shared conftest.
