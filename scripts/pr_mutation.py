@@ -50,8 +50,10 @@ def changed_paths(base: str, head: str, kind: str = "ACMRTD") -> set[str]:
 
 def test_coverage(paths: list[str]) -> set[str]:
     """Select production files exercised by changed tests using actual coverage."""
+    # Probes may run outside the repository's pytest configuration. Prevent
+    # respx's entry point from importing httpx before HA installs its alias.
     subprocess.run([sys.executable, "-m", "coverage", "run", "-m", "pytest",
-                    "-q", *paths], check=True)
+                    "-p", "no:respx", "-q", *paths], check=True)
     report = Path(".pr-mutation-coverage.json")
     try:
         subprocess.run([sys.executable, "-m", "coverage", "json",
