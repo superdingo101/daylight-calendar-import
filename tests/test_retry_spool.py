@@ -105,7 +105,7 @@ async def test_corrupt_or_missing_saved_attachment_fails_before_provider(spool_h
     job = job_for_spool(source, name, digest, size)
     stored = tmp_path / "daylight_calendar_import_retry" / name
     stored.write_bytes(b"corrupted!!")
-    with pytest.raises(RetryAttachmentError, match="integrity"):
+    with pytest.raises(RetryAttachmentError, match="^Saved attachment failed integrity verification$"):
         async with async_replay_source(spool_hass, job):
             pass
     stored.unlink()
@@ -303,7 +303,7 @@ async def test_spool_requires_a_private_staging_path(spool_hass, tmp_path):
     path = tmp_path / "daylight-source.png"
     path.write_bytes(b"source bytes")
     source = replace(source_for_stage(path), metadata={})
-    with pytest.raises(RetryAttachmentError, match="not available for a durable retry"):
+    with pytest.raises(RetryAttachmentError, match="^Uploaded file is not available for a durable retry$"):
         await async_spool_upload(spool_hass, source)
     assert not (tmp_path / "daylight_calendar_import_retry").exists()
 
@@ -339,7 +339,7 @@ async def test_replay_requires_configured_media_for_visual_bytes(
     source = source_for_stage(path)
     name, digest, size = await async_spool_upload(spool_hass, source)
     spool_hass.config.media_dirs = {}
-    with pytest.raises(RetryAttachmentError, match="No local media directory"):
+    with pytest.raises(RetryAttachmentError, match="^No local media directory is configured$"):
         async with async_replay_source(spool_hass, job_for_spool(source, name, digest, size)):
             pytest.fail("AI must not receive a local source without configured media")
     assert (tmp_path / "daylight_calendar_import_retry" / name).exists()
@@ -499,7 +499,7 @@ async def test_replay_detects_empty_wrong_size_or_oversized_private_data(
     name, digest, size = await async_spool_upload(spool_hass, source)
     stored = tmp_path / "daylight_calendar_import_retry" / name
     stored.write_bytes(bytes_written)
-    with pytest.raises(RetryAttachmentError, match="integrity"):
+    with pytest.raises(RetryAttachmentError, match="^Saved attachment failed integrity verification$"):
         async with async_replay_source(spool_hass, job_for_spool(source, name, digest, size)):
             pytest.fail("corrupt bytes must not reach the provider")
 

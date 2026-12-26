@@ -592,7 +592,7 @@ async def test_reject_pending_event_action_checks_permissions_and_uncertainty(mo
     with pytest.raises(ServiceValidationError, match="not found"):
         await handler(call)
     store.async_reject_event.side_effect = PendingImportApprovalUncertainError(item.id)
-    with pytest.raises(ServiceValidationError, match="uncertain calendar write"):
+    with pytest.raises(ServiceValidationError, match="^This event has an uncertain calendar write; resolve it before rejecting$"):
         await handler(call)
 
     store.async_reject_event.reset_mock(side_effect=True)
@@ -738,7 +738,7 @@ async def test_resolve_uncertain_action_enforces_permissions_and_state(monkeypat
     }
     store.async_resolve_uncertain.assert_awaited_once_with(item.id, event_id, "created")
     uncertain = PendingEvent(event_id, item.events[0].draft, "write_uncertain",
-                             item.events[0].calendar_entity, "attempt-a")
+                             "calendar.family", "attempt-a")
     call.data["expected_event"] = uncertain.as_service_dict()
     assert await handler(call) == {"pending_id": item.id, "event_id": event_id,
                                    "resolution": "created"}
@@ -1358,7 +1358,7 @@ async def test_calendar_create_event_refuses_naive_timed_endpoints_before_write(
     """Direct draft construction must not silently use the host's local timezone."""
     hass = FakeHass()
     original = EventDraft(title="Incomplete flight", start=start, end=end, all_day=False)
-    with pytest.raises(DraftValidationError, match="timed events must include timezone offsets"):
+    with pytest.raises(DraftValidationError, match="^timed events must include timezone offsets$"):
         await _async_create_calendar_event(hass, "calendar.family", original)
     assert hass.services.calls == []
 
@@ -1943,7 +1943,7 @@ async def test_text_parser_boundary_rejects_attachment_only_source():
     attachment_only = SourceDocument(
         id=text_source.id, kind=SourceKind.PDF, received_at=text_source.received_at
     )
-    with pytest.raises(SourceValidationError, match="no text") as caught:
+    with pytest.raises(SourceValidationError, match="^This source has no text or attachments for the configured parser$") as caught:
         await _async_parse_source(FakeHass(), attachment_only, "ai_task.test")
     assert caught.value.code == "empty_source"
 
@@ -3347,7 +3347,7 @@ async def test_manual_submission_serializes_source_id_after_authorization(
     try:
         assert len(store.processing_source_fingerprints) == 1
         assert first in store.active_service_handlers
-        with pytest.raises(ServiceValidationError, match="still processing; wait and check activity"):
+        with pytest.raises(ServiceValidationError, match="^This submission is still processing; wait and check activity before retrying$"):
             await handler(call("same-source"))
         assert parser.await_count == 1
         assert len(adapter_calls) == (0 if kind == SourceKind.MANUAL_TEXT else 1)
@@ -3934,3 +3934,150 @@ async def test_activity_lookup_attaches_only_matching_retry_job_and_keeps_list_p
     assert permissions.calls == [(entity, POLICY_CONTROL) for _ in range(3)
                                  for entity in ("ai_task.test", "calendar.family")]
     assert "retry_job" not in first
+
+
+async def test_reprocess_service_preserves_original_identity_and_route_metadata(monkeypatch):
+    from custom_components.daylight_calendar_import.const import SERVICE_REPROCESS_PENDING
+    from custom_components.daylight_calendar_import.source_routing import SourceRoutingPlan
+
+    original = PendingImport.create(source_text="Original invitation", events=[draft()],
+                                    source_title="Birthday invitation")
+    new_draft = draft(True)
+    outcome = ParseOutcome([new_draft], ["AI disclosure"], [("Timezone assumption",)])
+    parse = AsyncMock(return_value=outcome)
+    hass = FakeHass(user=SimpleNamespace(permissions=FakePermissions()))
+    store = SimpleNamespace(async_load=AsyncMock(), list_notifications=Mock(return_value=()))
+    async def reprocess(identifier, callback):
+        assert identifier == original.id
+        assert asyncio.current_task() in store.active_submissions
+        candidates, warnings = await callback(original)
+        candidate, = candidates
+        assert candidate.draft == new_draft
+        assert candidate.calendar_entity == "calendar.family"
+        assert candidate.routing_unresolved is True
+        assert candidate.date_time_assumptions == ("Timezone assumption",)
+        assert warnings == ("AI disclosure", "Route disclosure")
+        return original, 1, 0
+
+    store.async_reprocess = AsyncMock(side_effect=reprocess)
+    monkeypatch.setattr("custom_components.daylight_calendar_import.PendingImportStore", lambda h: store)
+    monkeypatch.setattr("custom_components.daylight_calendar_import._async_parse_source", parse)
+    monkeypatch.setattr("custom_components.daylight_calendar_import.plan_source_routing",
+                        lambda source, **kwargs: SourceRoutingPlan(source, "calendar.family", ("Route disclosure",), True))
+    await async_setup_entry(hass, entry())
+    handler = hass.services.handlers[(DOMAIN, SERVICE_REPROCESS_PENDING)][0]
+    result = await handler(SimpleNamespace(data={ATTR_PENDING_ID: original.id}, context=Context(user_id="reviewer")))
+    assert result == {"pending": original.as_service_dict(), "added_events": 1, "duplicate_events": 0}
+    owner, source, ai_entity = parse.await_args.args
+    assert owner is hass
+    assert source.id == original.id
+    assert source.title == original.source_title
+    assert source.text == original.source_text
+    assert ai_entity == "ai_task.test"
+    assert parse.await_args.kwargs == {"reference_datetime": datetime.fromisoformat(original.created_at)}
+    assert store.active_submissions == set()
+
+
+@pytest.mark.parametrize("kind,has_attachment", [("image", True), ("pdf", True), ("pdf", False)])
+async def test_durable_upload_contract_preserves_retry_ownership_metadata_and_claim(
+    monkeypatch, kind, has_attachment,
+):
+    hass = FakeHass(user=SimpleNamespace(permissions=FakePermissions()))
+    seed = TextSourceAdapter().create("seed")
+    media_type = "image/png" if kind == "image" else "application/pdf"
+    digest = "a" * 64
+    notes = [("Review the inferred clock",)]
+    outcome = ParseOutcome([draft()], ["Parser warning"], notes)
+    attachments = (SourceAttachment("attachment", media_type, 16, "media-source://media_source/local/staged", sha256=digest),) if has_attachment else ()
+    source = SourceDocument(
+        seed.id, SourceKind(kind), seed.received_at,
+        text=None if has_attachment else "Extracted schedule",
+        title="Original parser title", attachments=attachments,
+        metadata={"retry_stage_path": "/private/test-upload"},
+    )
+    @asynccontextmanager
+    async def source_adapter(*args):
+        yield source
+
+    parsed = AsyncMock(return_value=outcome)
+    spool = AsyncMock(return_value=("retained-file", digest, 16))
+    deletion = AsyncMock()
+    store = SimpleNamespace(
+        async_load=AsyncMock(), list_notifications=Mock(return_value=()),
+        async_begin_submission=AsyncMock(return_value="activity-upload"),
+        get_retry_job=Mock(side_effect=[SimpleNamespace(claim="owned-claim"), SimpleNamespace(claim="owned-claim"), None]),
+        list_retry_jobs=Mock(return_value=[]),
+        is_source_duplicate=Mock(return_value=False),
+        async_add=AsyncMock(return_value=PendingImportAddResult(pending(), False, 0)),
+    )
+    async def parser_contract(*args, **kwargs):
+        assert asyncio.current_task() in store.active_submissions
+        assert store.async_begin_submission.await_count == 1
+        return outcome
+    parsed.side_effect = parser_contract
+    monkeypatch.setattr("custom_components.daylight_calendar_import.PendingImportStore", lambda h: store)
+    monkeypatch.setattr("custom_components.daylight_calendar_import._async_parse_source", parsed)
+    monkeypatch.setattr("custom_components.daylight_calendar_import.async_spool_upload", spool)
+    monkeypatch.setattr("custom_components.daylight_calendar_import.async_delete_saved", deletion)
+    monkeypatch.setattr("custom_components.daylight_calendar_import.async_image_source" if kind == "image" else
+                        "custom_components.daylight_calendar_import.async_pdf_source", source_adapter)
+    await async_setup_entry(hass, entry())
+    handler = hass.services.handlers[(DOMAIN, SERVICE_SUBMIT_IMAGE if kind == "image" else SERVICE_SUBMIT_PDF)][0]
+    response = await handler(SimpleNamespace(
+        data={ATTR_FILE_ID: "a" * 32, ATTR_SOURCE_ID: "upload-source",
+              "original_filename": "invitation", "reimport_duplicates": True},
+        context=Context(user_id="owner"),
+    ))
+    store.async_begin_submission.assert_awaited_once_with(
+        source_kind=kind, source_title="invitation", received_at=seed.received_at,
+        retry_source_text="" if has_attachment else "Extracted schedule", retry_source_id="upload-source",
+        retry_provider="ai_task.test", retry_calendar="calendar.family",
+        retry_owner="owner", retry_reimport_duplicates=True, retry_attachment_path="retained-file",
+        retry_attachment_sha256=digest, retry_attachment_size=16,
+        retry_attachment_media_type=media_type, retry_attachment_in_ai=has_attachment,
+        retry_parser_title="Original parser title", retry_routing_unresolved=False,
+    )
+    assert spool.await_args.args[0] is hass
+    store.async_add.assert_awaited_once()
+    kwargs = store.async_add.await_args.kwargs
+    assert kwargs["source_kind"] == kind
+    assert kwargs["source_title"] == "invitation"
+    assert kwargs["retry_claim"] == "owned-claim"
+    assert kwargs["event_assumptions"] == notes
+    assert kwargs["routing_unresolved"] is False
+    assert kwargs["reimport_duplicates"] is True
+    assert response["warnings"] == ["Parser warning"]
+    deletion.assert_awaited_once_with(hass, "retained-file")
+    assert store.active_submissions == set()
+
+
+async def test_text_submission_retains_owner_opt_in_and_assumptions(monkeypatch):
+    hass = FakeHass(user=SimpleNamespace(permissions=FakePermissions()))
+    notes = [("Time is approximate",)]
+    parser = AsyncMock(return_value=ParseOutcome([draft()], ["Review"], notes))
+    store = SimpleNamespace(
+        async_load=AsyncMock(), list_notifications=Mock(return_value=()),
+        async_begin_submission=AsyncMock(return_value="activity-text"),
+        get_retry_job=Mock(return_value=SimpleNamespace(claim="original")),
+        is_source_duplicate=Mock(return_value=False),
+        async_add=AsyncMock(return_value=PendingImportAddResult(pending(), False, 0)),
+    )
+    monkeypatch.setattr("custom_components.daylight_calendar_import.PendingImportStore", lambda h: store)
+    monkeypatch.setattr("custom_components.daylight_calendar_import._async_parse_source", parser)
+    await async_setup_entry(hass, entry())
+    handler = hass.services.handlers[(DOMAIN, SERVICE_SUBMIT_TEXT)][0]
+    response = await handler(SimpleNamespace(data={ATTR_TEXT: "Calendar: unknown\nDinner",
+        ATTR_SOURCE_ID: "source", "reimport_duplicates": True}, context=Context(user_id="owner")))
+    kwargs = store.async_begin_submission.await_args.kwargs
+    assert kwargs["retry_owner"] == "owner"
+    assert kwargs["retry_reimport_duplicates"] is True
+    assert kwargs["retry_source_id"] == "source"
+    assert kwargs["retry_source_text"] == "Calendar: unknown\nDinner"
+    assert kwargs["retry_calendar"] == "calendar.family"
+    kwargs = store.async_add.await_args.kwargs
+    assert kwargs["retry_claim"] == "original"
+    assert kwargs["event_assumptions"] == notes
+    assert kwargs["reimport_duplicates"] is True
+    assert kwargs["routing_unresolved"] is True
+    assert response["warnings"][0] == "Review"
+    assert store.active_submissions == set()

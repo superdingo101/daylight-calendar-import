@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -26,6 +27,10 @@ from test_notification_journal import record as notification
 def isolated_disk_storage(hass, tmp_path):
     """Actual-byte tests must not share the HA fixture's package config path."""
     hass.config.config_dir = str(tmp_path)
+
+
+REPAIR_MESSAGE = ("Daylight import storage needs repair. Preserve the original file and restore "
+                  "a known-good backup with Home Assistant stopped.")
 
 
 def valid_data():
@@ -83,10 +88,10 @@ async def test_bad_row_preserves_prior_snapshot_and_blocks_all_writes(monkeypatc
     with pytest.raises(PendingImportStorageError, match="storage needs repair") as error:
         await store.async_load()
     assert "private-source" not in str(error.value)
-    assert not store.accepting_services
+    assert store.accepting_services is False
     assert prior == (store.list(), store.list_activity(), store.list_notifications(),
                      store._seen_source_fingerprints, store._seen_event_fingerprints, dict(store._source_claims))
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_add(source_text="new", events=[replace(draft(), title="Different meeting")])
     assert len(backend.saved) == before
     assert backend.load_result == broken
@@ -104,7 +109,7 @@ async def test_duplicate_identity_fails_closed_instead_of_collapsing_work(monkey
     rows.append(deepcopy(rows[0]))
     backend = FakeStoreBackend(data)
     store = make_store(monkeypatch, backend)
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_load()
     assert store.list() == () and store.list_notifications() == ()
     assert backend.saved == []
@@ -114,7 +119,7 @@ async def test_duplicate_identity_fails_closed_instead_of_collapsing_work(monkey
 async def test_unknown_envelope_preserved_without_partial_salvage(monkeypatch, data):
     backend = FakeStoreBackend(data)
     store = make_store(monkeypatch, backend)
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_load()
     assert backend.saved == [] and backend.load_result == data
 
@@ -125,7 +130,7 @@ async def test_missing_store_does_not_reset_previously_loaded_work(monkeypatch):
     await store.async_load()
     pending = store.list()
     backend.load_result = None
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_load()
     assert store.list() == pending
 
@@ -180,11 +185,11 @@ async def test_original_corrupt_bytes_are_not_renamed_reset_or_logged(hass, monk
     actual_disk_loader(monkeypatch)
     path = await write_original(hass, content)
     store = PendingImportStore(hass)
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_load()
     assert await hass.async_add_executor_job(path.read_bytes) == content
     assert list(path.parent.glob(f"{STORAGE_KEY}.corrupt.*")) == []
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_add(source_text="do not overwrite", events=[draft()])
     assert "private-source" not in caplog.text and "private-value" not in caplog.text
 
@@ -198,10 +203,10 @@ async def test_original_valid_load_then_disk_corruption_has_no_stale_cache(hass,
     prior = store.list()
     assert store._store._data is None
     await hass.async_add_executor_job(path.write_bytes, b'{"broken":')
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_load()
     assert store.list() == prior and store._store._data is None
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_resolve_uncertain(prior[0].id, prior[0].events[0].id, "not_created")
     assert await hass.async_add_executor_job(path.read_bytes) == b'{"broken":'
     await hass.async_add_executor_job(path.write_bytes, original)
@@ -216,7 +221,7 @@ async def test_earlier_ha_corrupt_backup_prevents_fresh_empty_replacement(hass, 
     original = await write_original(hass, b"preserved private source")
     await hass.async_add_executor_job(original.rename, backup)
     store = PendingImportStore(hass)
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_load()
     assert not path.exists()
     assert await hass.async_add_executor_job(backup.read_bytes) == b"preserved private source"
@@ -230,7 +235,7 @@ async def test_v1_invalid_late_collection_does_not_migrate_or_overwrite_original
     legacy["seen_event_fingerprints"] = {"broken": "recoverable"}
     content = json.dumps(envelope(legacy, version=1)).encode()
     path = await write_original(hass, content)
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await PendingImportStore(hass).async_load()
     assert await hass.async_add_executor_job(path.read_bytes) == content
 
@@ -272,7 +277,7 @@ async def test_unexpected_empty_base_loader_cannot_replace_valid_original(hass, 
     path = await write_original(hass, content)
     monkeypatch.setattr(Store, "_async_load_data", AsyncMock(return_value=None))
     store = PendingImportStore(hass)
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_load()
     assert store._store._data is None
     assert await hass.async_add_executor_job(path.read_bytes) == content
@@ -404,7 +409,7 @@ async def test_malformed_activity_status_preserves_old_snapshot_and_blocks_reten
     broken["activity"][0]["status"] = "processing "
     backend.load_result = broken
     before = len(backend.saved)
-    with pytest.raises(PendingImportStorageError):
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_load()
     assert store.list_activity() == prior
     assert store._storage_blocked
@@ -534,8 +539,8 @@ async def test_malformed_fingerprint_on_disk_preserves_original_file(hass, monke
         await store.async_load()
     assert await hass.async_add_executor_job(location.read_bytes) == original
     assert list(location.parent.glob(f"{STORAGE_KEY}.corrupt.*")) == []
-    assert not store.accepting_services
-    with pytest.raises(PendingImportStorageError):
+    assert store.accepting_services is False
+    with pytest.raises(PendingImportStorageError, match=f"^{re.escape(REPAIR_MESSAGE)}$"):
         await store.async_add(source_text="new source", events=[draft()])
     assert await hass.async_add_executor_job(location.read_bytes) == original
 

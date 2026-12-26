@@ -83,7 +83,7 @@ def test_observation_window_retains_local_timezone_and_dst_boundaries():
 
 def test_window_rejects_reversed_dates():
     invalid = EventDraft("Practice", "2026-10-09", "2026-10-08", True)
-    with pytest.raises(CalendarObservationError, match="Invalid event interval"):
+    with pytest.raises(CalendarObservationError, match="^Invalid event interval$"):
         observation_window(invalid, local_zone=ZONE)
 
 
@@ -537,7 +537,7 @@ def test_draft_timezone_conversion_overflow_fails_at_observation_boundary(
 def test_all_day_draft_utc_range_overflow_has_explicit_observation_error():
     """All-day local midnight at year 1 can precede the minimum UTC instant."""
     extreme = EventDraft("Year one", "0001-01-01", "0001-01-02", True)
-    with pytest.raises(CalendarObservationError, match="Invalid event interval"):
+    with pytest.raises(CalendarObservationError, match="^Invalid event interval$"):
         observation_window(extreme, local_zone=timezone(timedelta(hours=1)))
 
 
@@ -552,7 +552,7 @@ async def test_provider_timezone_conversion_overflow_fails_before_classification
     fake = hass({"calendar.work": {"events": [
         existing(start=start, end=end),
     ]}})
-    with pytest.raises(CalendarObservationError, match="Invalid timed calendar interval"):
+    with pytest.raises(CalendarObservationError, match="^Invalid timed calendar interval$"):
         await async_observe_candidates(
             fake, draft(), observed_calendars=["calendar.work"],
             local_zone=ZONE, context=READ_CONTEXT,
@@ -1275,7 +1275,7 @@ def test_approval_probe_skipped_local_calendar_day_is_not_an_empty_query():
     # Pacific/Apia skipped December 30, 2011 entirely when crossing the
     # international date line. Adjacent date midnights can map to one instant.
     skipped = EventDraft("Holiday", "2011-12-30", "2011-12-31", True)
-    with pytest.raises(CalendarObservationError, match="Invalid event interval"):
+    with pytest.raises(CalendarObservationError, match="^Invalid event interval$"):
         _approval_start_window(skipped, local_zone=ZoneInfo("Pacific/Apia"))
 
 
