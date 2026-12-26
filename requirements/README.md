@@ -44,3 +44,14 @@ framework uses isolated real serialized storage through the shared conftest.
 The preflight explicitly exercises the HA autouse fixtures, config entries
 and storage before starting mutation work. Changes to dependencies require
 comprehensive clean mutation validation, not a bounded score.
+
+The pinned mutmut 3.8.0 statistics collector still reads pytest's removed
+private `_nodeid` attribute on pytest 9.2. The test-only hook in
+`tests/mutation_compat.py` supplies a missing alias from the public `nodeid`
+only while that collector is registered. This is the equivalent of the
+upstream 3.8.1 runner correction without adopting that release's changed
+mutation generator. It does not change test selection, mutant generation,
+verdicts, or thresholds. The mandatory preflight also runs a tiny cold
+mutation project using this hook, verifies exact sync/async test attribution,
+and requires every sample mutant to be killed. Remove the bridge when a
+separately validated mutmut engine upgrade makes it unnecessary.

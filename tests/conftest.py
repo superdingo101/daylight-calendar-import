@@ -7,6 +7,7 @@ import pytest
 from homeassistant.core import HomeAssistant
 
 from tests.ha_compat import OFFICIAL_FRAMEWORK
+from tests.mutation_compat import pytest_collection_modifyitems  # noqa: F401
 
 import custom_components.daylight_calendar_import.retry_scheduler as retry_scheduler
 
