@@ -80,7 +80,7 @@ def test_missing_and_zero_confidence_use_safe_boundary_values():
     ],
 )
 def test_timed_event_rejects_either_missing_timezone_offset(start, end):
-    with pytest.raises(DraftValidationError, match="timezone offsets"):
+    with pytest.raises(DraftValidationError, match="^timed events must include timezone offsets$"):
         EventDraft.from_mapping(timed(start=start, end=end))
 
 

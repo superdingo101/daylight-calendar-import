@@ -732,7 +732,7 @@ async def test_edit_event_rejects_missing_uncertain_or_duplicate(monkeypatch):
     }]}
     uncertain_store = make_store(monkeypatch, backend)
     await uncertain_store.async_load()
-    with pytest.raises(PendingEventEditError, match="Uncertain"):
+    with pytest.raises(PendingEventEditError, match="^Uncertain calendar write must be resolved before editing$"):
         await uncertain_store.async_edit_event(first.id, first.events[0].id, second_draft())
 
 
@@ -1075,7 +1075,7 @@ async def test_resolve_rejects_invalid_state_missing_ids_and_failed_save(monkeyp
 
     ready = make_store(monkeypatch, FakeStoreBackend(load_result={"items": [item.as_dict()]}))
     await ready.async_load()
-    with pytest.raises(PendingEventResolutionError, match="no uncertain"):
+    with pytest.raises(PendingEventResolutionError, match="^Event has no uncertain calendar write$"):
         await ready.async_resolve_uncertain(item.id, event.id, "created")
 
 
@@ -1863,7 +1863,7 @@ async def test_claim_cannot_be_finalized_with_different_source(monkeypatch):
     assert activity_id is not None
     saved_count = len(backend.saved)
 
-    with pytest.raises(ValueError, match="does not match claimed source"):
+    with pytest.raises(ValueError, match="^source_id does not match claimed source$"):
         await store.async_add(
             source_text="Friday at 5", events=[draft()],
             source_id="<different@example.test>", activity_id=activity_id,

@@ -389,7 +389,7 @@ async def test_missing_calendar_component_and_entity_fail_closed():
             context=READ_CONTEXT,
         )
     fake = hass({"calendar.school": {"events": [existing()]}})
-    with pytest.raises(CalendarObservationError, match="incomplete"):
+    with pytest.raises(CalendarObservationError, match="^Calendar observation is incomplete$"):
         await async_observe_candidates(
             fake, draft(), observed_calendars=["calendar.school", "calendar.missing"],
             local_zone=ZONE, context=READ_CONTEXT,
@@ -849,7 +849,7 @@ async def test_unavailable_calendar_entity_fails_before_any_provider_read(positi
     })
     target = "calendar.family" if position == "first" else "calendar.work"
     fake.providers[target].available = False
-    with pytest.raises(CalendarObservationError, match="incomplete"):
+    with pytest.raises(CalendarObservationError, match="^Calendar observation is incomplete$"):
         await async_observe_candidates(
             fake, draft(), observed_calendars=["calendar.family", "calendar.work"],
             local_zone=ZONE, context=READ_CONTEXT,
@@ -879,7 +879,7 @@ async def test_calendar_becoming_unavailable_during_its_own_read_fails_closed():
 
     provider.available = True
     provider.async_get_events.side_effect = read_then_disconnect
-    with pytest.raises(CalendarObservationError, match="incomplete"):
+    with pytest.raises(CalendarObservationError, match="^Calendar observation is incomplete$"):
         await async_observe_candidates(
             fake, draft(), observed_calendars=["calendar.work"],
             local_zone=ZONE, context=READ_CONTEXT,
@@ -899,7 +899,7 @@ async def test_later_calendar_unavailable_during_first_read_is_never_queried():
         return []
 
     first.async_get_events.side_effect = disconnect_later_calendar
-    with pytest.raises(CalendarObservationError, match="incomplete"):
+    with pytest.raises(CalendarObservationError, match="^Calendar observation is incomplete$"):
         await async_observe_candidates(
             fake, draft(),
             observed_calendars=["calendar.first", "calendar.second"],
@@ -921,7 +921,7 @@ async def test_earlier_calendar_unavailable_during_later_read_invalidates_result
         return []
 
     second.async_get_events.side_effect = disconnect_earlier_calendar
-    with pytest.raises(CalendarObservationError, match="incomplete"):
+    with pytest.raises(CalendarObservationError, match="^Calendar observation is incomplete$"):
         await async_observe_candidates(
             fake, draft(),
             observed_calendars=["calendar.first", "calendar.second"],
@@ -942,7 +942,7 @@ async def test_calendar_entity_replaced_during_read_invalidates_cached_response(
         return []
 
     provider.async_get_events.side_effect = replace_entity
-    with pytest.raises(CalendarObservationError, match="incomplete"):
+    with pytest.raises(CalendarObservationError, match="^Calendar observation is incomplete$"):
         await async_observe_candidates(
             fake, draft(), observed_calendars=["calendar.work"],
             local_zone=ZONE, context=READ_CONTEXT,
@@ -958,7 +958,7 @@ async def test_calendar_component_replaced_during_read_invalidates_result():
         return []
 
     provider.async_get_events.side_effect = replace_component
-    with pytest.raises(CalendarObservationError, match="incomplete"):
+    with pytest.raises(CalendarObservationError, match="^Calendar observation is incomplete$"):
         await async_observe_candidates(
             fake, draft(), observed_calendars=["calendar.work"],
             local_zone=ZONE, context=READ_CONTEXT,

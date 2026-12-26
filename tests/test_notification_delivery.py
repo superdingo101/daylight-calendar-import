@@ -150,7 +150,7 @@ async def test_optimistic_delivery_snapshot_and_identity_validation(monkeypatch)
     newer = replace(original, attempts=1)
     assert await store.async_update_notification(original, newer)
     assert not await store.async_update_notification(original, replace(original, status="sent"))
-    with pytest.raises(ValueError, match="identity cannot change"):
+    with pytest.raises(ValueError, match="^Notification identity cannot change$"):
         await store.async_update_notification(newer, replace(newer, event_id="other"))
 
 

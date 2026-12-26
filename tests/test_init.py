@@ -14,7 +14,7 @@ import voluptuous as vol
 
 from homeassistant.auth.permissions.const import POLICY_CONTROL
 from homeassistant.core import Context, SupportsResponse
-from homeassistant.exceptions import ServiceValidationError, Unauthorized, UnknownUser
+from homeassistant.exceptions import ConfigEntryError, ServiceValidationError, Unauthorized, UnknownUser
 from homeassistant.helpers import issue_registry as ir
 
 from custom_components.daylight_calendar_import import (
@@ -79,6 +79,7 @@ from custom_components.daylight_calendar_import.storage import (
     PendingImport,
     PendingImportAddResult,
     PendingImportApprovalUncertainError,
+    PendingImportStorageError,
 )
 
 
@@ -456,8 +457,10 @@ async def test_pending_reads_reject_anonymous_calls_before_store_access(monkeypa
     hass = FakeHass()
     await async_setup_entry(hass, entry())
     handler = hass.services.handlers[(DOMAIN, SERVICE_LIST_PENDING)][0]
-    with pytest.raises(Unauthorized):
+    with pytest.raises(Unauthorized) as refusal:
         await handler(SimpleNamespace(data={}, context=context))
+    assert refusal.value.context is context
+    assert refusal.value.permission == POLICY_CONTROL
     store.list.assert_not_called()
 
 
@@ -1427,7 +1430,14 @@ async def test_calendar_event_payload_contract_is_exact():
 
 
 async def test_service_registration_contracts(monkeypatch):
-    from custom_components.daylight_calendar_import import PARSE_SCHEMA
+    from custom_components.daylight_calendar_import import (
+        CONFIRM_TIMEZONE_SCHEMA, PARSE_SCHEMA, PREVIEW_TIMEZONE_SCHEMA,
+        RESET_DEDUPLICATION_SCHEMA, RETRY_JOB_SCHEMA,
+    )
+    from custom_components.daylight_calendar_import.const import (
+        SERVICE_CANCEL_RETRY_JOB, SERVICE_DELETE_RETRY_JOB, SERVICE_LIST_RETRY_JOBS,
+        SERVICE_REPROCESS_PENDING, SERVICE_RESET_DEDUPLICATION, SERVICE_RETRY_JOB,
+    )
 
     hass = FakeHass()
     pending_store = SimpleNamespace(async_load=AsyncMock(), list_notifications=Mock(return_value=()))
@@ -1453,6 +1463,16 @@ async def test_service_registration_contracts(monkeypatch):
         SERVICE_APPROVE_PENDING: (PENDING_SCHEMA, SupportsResponse.OPTIONAL),
         SERVICE_REJECT_PENDING: (PENDING_SCHEMA, SupportsResponse.OPTIONAL),
         SERVICE_LIST_PENDING: (None, SupportsResponse.ONLY),
+        SERVICE_LIST_ACTIVITY: (None, SupportsResponse.ONLY),
+        SERVICE_GET_ACTIVITY: (PENDING_SCHEMA, SupportsResponse.ONLY),
+        SERVICE_LIST_RETRY_JOBS: (None, SupportsResponse.ONLY),
+        SERVICE_RETRY_JOB: (RETRY_JOB_SCHEMA, SupportsResponse.ONLY),
+        SERVICE_CANCEL_RETRY_JOB: (RETRY_JOB_SCHEMA, SupportsResponse.ONLY),
+        SERVICE_DELETE_RETRY_JOB: (RETRY_JOB_SCHEMA, SupportsResponse.ONLY),
+        SERVICE_RESET_DEDUPLICATION: (RESET_DEDUPLICATION_SCHEMA, SupportsResponse.ONLY),
+        SERVICE_REPROCESS_PENDING: (PENDING_SCHEMA, SupportsResponse.ONLY),
+        SERVICE_PREVIEW_PENDING_TIMEZONE: (PREVIEW_TIMEZONE_SCHEMA, SupportsResponse.ONLY),
+        SERVICE_CONFIRM_PENDING_TIMEZONE: (CONFIRM_TIMEZONE_SCHEMA, SupportsResponse.ONLY),
         SERVICE_GET_PENDING: (PENDING_SCHEMA, SupportsResponse.ONLY),
         SERVICE_GET_PENDING_EVENT: (PENDING_EVENT_SCHEMA, SupportsResponse.ONLY),
         "check_pending_event": (PENDING_EVENT_SCHEMA, SupportsResponse.ONLY),
@@ -1470,6 +1490,7 @@ async def test_service_registration_contracts(monkeypatch):
             SupportsResponse.OPTIONAL,
         ),
     }
+    assert set(hass.services.handlers) == {(DOMAIN, service) for service in expected}
     for service, (schema, supports_response) in expected.items():
         _handler, options = hass.services.handlers[(DOMAIN, service)]
         assert options.get("schema") is schema
@@ -1681,7 +1702,7 @@ async def test_event_calendar_edit_and_approvals_route_to_selected_destination(m
         item.id, second.id, second.draft, calendar_entity="calendar.work", expected_event=None
     )
     edit_call.data[CONF_CALENDAR_ENTITY] = "calendar.unlisted"
-    with pytest.raises(ServiceValidationError, match="allowed calendars"):
+    with pytest.raises(ServiceValidationError, match="^Calendar is not in the allowed calendars$"):
         await edit(edit_call)
     store.async_edit_event.assert_awaited_once()
 
@@ -2509,6 +2530,7 @@ async def test_failed_sensor_rollback_keeps_store_until_retry_cleanup(monkeypatc
         await async_setup_entry(hass, config_entry)
     assert str(error.value) == "Previous Daylight sensor rollback is incomplete"
     assert hass.data[DOMAIN][config_entry.entry_id] is old_store
+    assert hass.config_entries.async_unload_platforms.await_args.args == (config_entry, ["sensor"])
 
     # The next successful cleanup allows a fresh entry setup.
     hass.config_entries.async_unload_platforms.return_value = True
@@ -2836,6 +2858,8 @@ async def test_check_pending_event_uses_read_only_observer_and_configured_scope(
         data={ATTR_PENDING_ID: item.id, ATTR_EVENT_ID: item.events[0].id},
         context=Context(user_id="test-user"),
     ))
+    assert response["pending_id"] == item.id
+    assert response["event_id"] == item.events[0].id
     assert response["observed_calendars"] == ["calendar.family", "calendar.school"]
     assert response["matches"] == [
         {"kind": "exact_duplicate", "calendar_entity": "calendar.family",
@@ -2897,7 +2921,7 @@ async def test_check_pending_event_refuses_result_after_concurrent_review_change
         if change == "edit" else None
     )
     release.set()
-    with pytest.raises(ServiceValidationError, match="changed during calendar check"):
+    with pytest.raises(ServiceValidationError, match="^Pending event changed during calendar check; refresh$"):
         await request_task
     observer.assert_awaited_once()
 
@@ -3222,7 +3246,7 @@ async def test_check_pending_event_conflict_notification_boundary(monkeypatch, c
     handler, _ = hass.services.handlers[(DOMAIN, SERVICE_CHECK_PENDING_EVENT)]
     call = SimpleNamespace(data={ATTR_PENDING_ID: item.id, ATTR_EVENT_ID: event.id}, context=Context(user_id="reviewer"))
     if outcome in ("stale", "changed_after_save"):
-        with pytest.raises(ServiceValidationError, match="changed during calendar check"):
+        with pytest.raises(ServiceValidationError, match="^Pending event changed during calendar check; refresh$"):
             await handler(call)
     else:
         response = await handler(call)
@@ -3536,7 +3560,7 @@ async def test_confirm_timezone_service_enforces_authentication_snapshot_and_res
                                  if key != "expected_event"})
 
     call.data["expected_event"] = None
-    with pytest.raises(ServiceValidationError, match="fresh event snapshot"):
+    with pytest.raises(ServiceValidationError, match="^A fresh event snapshot is required$"):
         await handler(call)
     call.data["expected_event"] = {**unresolved.as_service_dict(), "id": "other"}
     with pytest.raises(ServiceValidationError, match="Event changed"):
@@ -3636,12 +3660,12 @@ async def test_preview_timezone_service_returns_advisory_hints_and_exact_instant
     with pytest.raises(ServiceValidationError, match="Event changed"):
         await handler(call)
     store.get_event.return_value = replace(unresolved, status="write_uncertain")
-    with pytest.raises(ServiceValidationError, match="not awaiting timezone"):
+    with pytest.raises(ServiceValidationError, match="^Event is not awaiting timezone confirmation$"):
         await handler(call)
     store.get_event.return_value = replace(unresolved, draft=replace(
         unresolved.draft, temporal=None))
     call.data["expected_event"] = store.get_event.return_value.as_service_dict()
-    with pytest.raises(ServiceValidationError, match="not awaiting timezone"):
+    with pytest.raises(ServiceValidationError, match="^Event is not awaiting timezone confirmation$"):
         await handler(call)
 
     store.get_event.return_value = unresolved
@@ -3795,3 +3819,118 @@ async def test_timezone_preview_executor_revalidates_snapshot_and_wraps_overflow
     with pytest.raises(ServiceValidationError, match="date value out of range"):
         await handler(call)
     store.async_confirm_timezone.assert_not_awaited()
+
+
+async def test_setup_recovers_retry_spool_before_admission_and_reconciles_live_jobs(monkeypatch):
+    """Setup and periodic retention must use the same owned lock and live job reader."""
+    import custom_components.daylight_calendar_import as integration
+
+    hass = FakeHass()
+    config_entry = entry()
+    store = SimpleNamespace(
+        async_load=AsyncMock(), async_rearm_retry_jobs=AsyncMock(),
+        list_retry_jobs=Mock(return_value=()), list_notifications=Mock(return_value=()),
+    )
+    reconcile = AsyncMock()
+    scheduler = Mock()
+    monkeypatch.setattr(integration, "PendingImportStore", Mock(return_value=store))
+    monkeypatch.setattr(integration, "async_reconcile_spool", reconcile)
+    monkeypatch.setattr(integration, "RetryScheduler", scheduler)
+    monkeypatch.setattr(integration, "async_setup_email_runtime", AsyncMock(return_value=None))
+
+    async def reconcile_before_admission(owner, jobs, *, lock):
+        assert owner is hass
+        assert jobs is store.list_retry_jobs
+        assert lock is store.retry_spool_lock
+        if reconcile.await_count == 1:
+            store.async_load.assert_awaited_once_with()
+            store.async_rearm_retry_jobs.assert_awaited_once_with()
+            assert not hass.services.handlers
+            assert config_entry.entry_id not in hass.data.get(DOMAIN, {})
+    reconcile.side_effect = reconcile_before_admission
+
+    assert await integration.async_setup_entry(hass, config_entry) is True
+    reconcile.assert_awaited_once_with(hass, store.list_retry_jobs, lock=store.retry_spool_lock)
+    assert scheduler.call_args.args[:3] == (hass, store, store.retry_preferences)
+    assert scheduler.return_value is store.retry_runtime
+    scheduler.return_value.start.assert_called_once_with()
+    assert store.accepting_services is True
+    assert callable(scheduler.call_args.args[3])
+    await scheduler.call_args.kwargs["cleanup"]()
+    assert reconcile.await_count == 2
+    assert reconcile.await_args.args == (hass, store.list_retry_jobs)
+    assert reconcile.await_args.kwargs == {"lock": store.retry_spool_lock}
+
+
+async def test_setup_corrupt_store_exposes_only_repair_guidance(monkeypatch):
+    """The recovery issue must not expose private bytes or admit any service."""
+    import custom_components.daylight_calendar_import as integration
+
+    hass = FakeHass()
+    config_entry = entry()
+    store = SimpleNamespace(async_load=AsyncMock(
+        side_effect=PendingImportStorageError("private damaged data"),
+    ))
+    monkeypatch.setattr(integration, "PendingImportStore", Mock(return_value=store))
+    with pytest.raises(ConfigEntryError) as failure:
+        await integration.async_setup_entry(hass, config_entry)
+    assert str(failure.value) == (
+        "Daylight import storage needs repair. See Settings > System > Repairs."
+    )
+    integration.ir.async_create_issue.assert_called_once_with(
+        hass, DOMAIN, "storage_recovery", is_fixable=False,
+        severity=ir.IssueSeverity.ERROR, translation_key="storage_recovery",
+        is_persistent=True,
+        translation_placeholders={
+            "documentation_url": "https://github.com/superdingo101/daylight-calendar-import/blob/main/docs/storage-recovery.md",
+        },
+    )
+    integration.ir.async_delete_issue.assert_not_called()
+    assert not hass.services.handlers
+    assert config_entry.entry_id not in hass.data.get(DOMAIN, {})
+    hass.config_entries.async_forward_entry_setups.assert_not_awaited()
+
+
+async def test_activity_lookup_attaches_only_matching_retry_job_and_keeps_list_private(monkeypatch):
+    """The activity API joins retry summaries by ID, not by list position."""
+    first = {"id": "active-import", "status": "retry_waiting", "transitions": [
+        {"type": "retry_waiting", "detail": "private source details"},
+    ]}
+    second = {"id": "completed-import", "status": "calendar_created"}
+    summary = {"id": "active-import", "status": "waiting", "attempt_count": 1}
+    job = SimpleNamespace(summary=Mock(return_value=summary))
+    store = SimpleNamespace(
+        async_load=AsyncMock(), list_notifications=Mock(return_value=()),
+        list_activity=Mock(return_value=(first, second)),
+        get_activity=Mock(side_effect=lambda key: dict(first) if key == first["id"] else (
+            dict(second) if key == second["id"] else None
+        )),
+        get_retry_job=Mock(side_effect=lambda key: job if key == first["id"] else None),
+    )
+    permissions = FakePermissions()
+    hass = FakeHass(user=SimpleNamespace(permissions=permissions))
+    monkeypatch.setattr("custom_components.daylight_calendar_import.PendingImportStore",
+                        lambda _hass: store)
+    await async_setup_entry(hass, entry())
+    context = Context(user_id="reviewer")
+    listing = hass.services.handlers[(DOMAIN, SERVICE_LIST_ACTIVITY)][0]
+    detail = hass.services.handlers[(DOMAIN, SERVICE_GET_ACTIVITY)][0]
+    assert await listing(SimpleNamespace(data={}, context=context)) == {
+        "activity": [
+            {"id": first["id"], "status": first["status"], "retry_job": summary},
+            second,
+        ],
+    }
+    assert await detail(SimpleNamespace(data={ATTR_PENDING_ID: first["id"]}, context=context)) == {
+        "activity": {**first, "retry_job": summary},
+    }
+    assert await detail(SimpleNamespace(data={ATTR_PENDING_ID: second["id"]}, context=context)) == {
+        "activity": second,
+    }
+    assert job.summary.call_count == 2
+    assert set(call.args[0] for call in store.get_retry_job.call_args_list) == {
+        first["id"], second["id"],
+    }
+    assert permissions.calls == [(entity, POLICY_CONTROL) for _ in range(3)
+                                 for entity in ("ai_task.test", "calendar.family")]
+    assert "retry_job" not in first

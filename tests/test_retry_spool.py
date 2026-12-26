@@ -66,6 +66,7 @@ async def test_image_spool_is_private_and_replay_media_copy_is_temporary(spool_h
     stored = tmp_path / "daylight_calendar_import_retry" / name
     assert stored.read_bytes() == data
     assert stored.stat().st_mode & 0o777 == 0o600
+    assert stored.parent.stat().st_mode & 0o777 == 0o700
     job = job_for_spool(source, name, digest, size)
     async with async_replay_source(spool_hass, job) as replayed:
         assert replayed.received_at == source.received_at
@@ -76,6 +77,9 @@ async def test_image_spool_is_private_and_replay_media_copy_is_temporary(spool_h
         assert list((tmp_path / "media").iterdir())
     assert list((tmp_path / "media").iterdir()) == []
     assert stored.exists()
+    await async_delete_saved(spool_hass, name)
+    assert not stored.exists()
+    # Cleanup can be retried after a previous successful removal.
     await async_delete_saved(spool_hass, name)
     assert not stored.exists()
 
@@ -105,10 +109,10 @@ async def test_corrupt_or_missing_saved_attachment_fails_before_provider(spool_h
         async with async_replay_source(spool_hass, job):
             pass
     stored.unlink()
-    with pytest.raises(RetryAttachmentError, match="missing"):
+    with pytest.raises(RetryAttachmentError, match="^Saved attachment is missing$"):
         async with async_replay_source(spool_hass, job):
             pass
-    with pytest.raises(RetryAttachmentError, match="identifier"):
+    with pytest.raises(RetryAttachmentError, match="^Saved attachment identifier is invalid$"):
         await async_delete_saved(spool_hass, "../escape")
 
 
@@ -131,18 +135,18 @@ async def test_private_spool_reconciles_orphaned_files_but_preserves_active(spoo
 async def test_spool_rejects_empty_or_oversized_bytes(spool_hass, tmp_path, content):
     path = tmp_path / "daylight-file.png"
     path.write_bytes(content)
-    with pytest.raises(RetryAttachmentError, match="size limit"):
+    with pytest.raises(RetryAttachmentError, match="^Saved upload exceeds the retry size limit$"):
         await async_spool_upload(spool_hass, source_for_stage(path))
 
 
 async def test_non_upload_or_symlink_path_cannot_be_retained(spool_hass, tmp_path):
     other = tmp_path / "other-source.png"
     other.write_bytes(b"private")
-    with pytest.raises(RetryAttachmentError, match="Temporary"):
+    with pytest.raises(RetryAttachmentError, match="^Temporary upload is unavailable$"):
         await async_spool_upload(spool_hass, source_for_stage(other))
     link = tmp_path / "daylight-symlink"
     link.symlink_to(other)
-    with pytest.raises(RetryAttachmentError, match="Temporary"):
+    with pytest.raises(RetryAttachmentError, match="^Temporary upload is unavailable$"):
         await async_spool_upload(spool_hass, source_for_stage(link))
 
 
@@ -257,7 +261,7 @@ async def test_spool_rejects_untrusted_disk_shapes(
         target = tmp_path / "outside"
         target.mkdir()
         root.symlink_to(target, target_is_directory=True)
-        with pytest.raises(RetryAttachmentError, match="Unsafe private retry directory"):
+        with pytest.raises(RetryAttachmentError, match="^Unsafe private retry directory$"):
             await async_spool_upload(spool_hass, source_for_stage(path))
         assert list(target.iterdir()) == []
         return
@@ -265,7 +269,7 @@ async def test_spool_rejects_untrusted_disk_shapes(
     if scenario == "source_not_regular":
         with monkeypatch.context() as patch:
             patch.setattr(spool_module.stat, "S_ISREG", lambda _mode: False)
-            with pytest.raises(RetryAttachmentError, match="Temporary upload is unavailable"):
+            with pytest.raises(RetryAttachmentError, match="^Temporary upload is unavailable$"):
                 spool_module._spool_copy(spool_hass, str(path))
         assert not root.exists()
         return
@@ -275,7 +279,7 @@ async def test_spool_rejects_untrusted_disk_shapes(
     job = job_for_spool(source, name, digest, size)
     with monkeypatch.context() as patch:
         patch.setattr(spool_module.stat, "S_ISREG", lambda _mode: False)
-        with pytest.raises(RetryAttachmentError, match="Saved attachment is missing"):
+        with pytest.raises(RetryAttachmentError, match="^Saved attachment is missing$"):
             spool_module._read_saved(spool_hass, job)
     assert (root / name).read_bytes() == b"source"
 
@@ -436,7 +440,7 @@ def test_reconcile_missing_and_symlinked_private_roots(spool_hass, tmp_path):
     outside = tmp_path / "outside"
     outside.mkdir()
     root.symlink_to(outside, target_is_directory=True)
-    with pytest.raises(RetryAttachmentError, match="Unsafe private retry directory"):
+    with pytest.raises(RetryAttachmentError, match="^Unsafe private retry directory$"):
         spool_module._reconcile(spool_hass, frozenset())
     assert list(outside.iterdir()) == []
 
@@ -469,7 +473,7 @@ async def test_clear_private_spool_never_traverses_other_content(
     sentinel.write_bytes(b"preserve")
     if scenario == "root_symlink":
         root.symlink_to(outside, target_is_directory=True)
-        with pytest.raises(RetryAttachmentError, match="Unsafe private retry directory"):
+        with pytest.raises(RetryAttachmentError, match="^Unsafe private retry directory$"):
             await async_clear_spool(spool_hass)
         assert root.is_symlink()
     else:
@@ -498,3 +502,44 @@ async def test_replay_detects_empty_wrong_size_or_oversized_private_data(
     with pytest.raises(RetryAttachmentError, match="integrity"):
         async with async_replay_source(spool_hass, job_for_spool(source, name, digest, size)):
             pytest.fail("corrupt bytes must not reach the provider")
+
+
+async def test_saved_attachment_symlink_never_exposes_matching_outside_bytes(spool_hass, tmp_path):
+    """Even a same-content replacement symlink is not an owned spool file."""
+    path = tmp_path / "daylight-original.png"
+    path.write_bytes(b"valid private attachment")
+    source = source_for_stage(path)
+    name, digest, size = await async_spool_upload(spool_hass, source)
+    job = job_for_spool(source, name, digest, size)
+    stored = tmp_path / "daylight_calendar_import_retry" / name
+    stored.unlink()
+    stored.symlink_to(path)
+    with pytest.raises(RetryAttachmentError, match="^Saved attachment is missing$"):
+        async with async_replay_source(spool_hass, job):
+            pytest.fail("outside bytes must not reach the provider")
+    assert path.read_bytes() == b"valid private attachment"
+
+
+async def test_exact_size_limit_and_nested_storage_paths(spool_hass, tmp_path):
+    """Exactly ten MiB is accepted; absent parents are created safely."""
+    path = tmp_path / "daylight-boundary.png"
+    data = b"x" * (10 * 1024 * 1024)
+    path.write_bytes(data)
+    source = source_for_stage(path)
+    spool_hass.config.path = lambda name: str(tmp_path / "nested" / "config" / name)
+    spool_hass.config.media_dirs = {"local": str(tmp_path / "nested" / "media" / "local")}
+    name, digest, size = await async_spool_upload(spool_hass, source)
+    assert size == len(data)
+    assert digest == sha256(data).hexdigest()
+    job = job_for_spool(source, name, digest, size)
+    async with async_replay_source(spool_hass, job):
+        staged, = (tmp_path / "nested" / "media" / "local").iterdir()
+        assert staged.read_bytes() == data
+    assert list((tmp_path / "nested" / "media" / "local").iterdir()) == []
+    saved = tmp_path / "nested" / "config" / "daylight_calendar_import_retry" / name
+    assert saved.read_bytes() == data
+    assert saved.parent.stat().st_mode & 0o777 == 0o700
+
+    saved.parent.chmod(0o755)
+    await async_spool_upload(spool_hass, source)
+    assert saved.parent.stat().st_mode & 0o777 == 0o700
