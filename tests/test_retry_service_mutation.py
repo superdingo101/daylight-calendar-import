@@ -36,6 +36,7 @@ def saved_job(**overrides):
         activity_id="saved-1",
         source_text="Christmas dinner on December 25 at 6 PM",
         source_id="manual-1",
+        source_title="Christmas dinner invitation",
         received_at=datetime(2026, 11, 18, 20, 35, tzinfo=UTC),
         provider_entity_id="ai_task.test",
         calendar_entity="calendar.family",
@@ -137,6 +138,7 @@ async def test_retry_list_hides_other_users_and_private_source(service_setup, is
     assert result == {"jobs": [job.summary() for job in (owned, other, no_owner) if job.id in expected_ids]}
     assert "source_text" not in str(result)
     assert "manual-1" not in str(result)
+    assert s.hass.auth.calls[-1] == "owner"
     assert s.store.async_claim_retry.await_count == 0
     assert s.permissions.calls == [
         ("ai_task.test", POLICY_CONTROL),
@@ -149,8 +151,10 @@ async def test_retry_list_hides_other_users_and_private_source(service_setup, is
 ])
 async def test_retry_actions_reject_non_owner_without_touching_job(service_setup, service):
     s = await service_setup(job=saved_job(owner_user_id="another-user"))
-    with pytest.raises(Unauthorized):
+    with pytest.raises(Unauthorized) as refusal:
         await s.invoke(service, job_id=s.job.id)
+    assert refusal.value.context.user_id == "owner"
+    assert refusal.value.permission == POLICY_CONTROL
     assert s.hass.auth.calls[-1] == "owner"
     s.store.async_claim_retry.assert_not_awaited()
     s.store.async_cancel_retry.assert_not_awaited()
@@ -349,7 +353,7 @@ async def test_manual_retry_cannot_execute_after_job_deleted_between_permission_
     """Authorization is not a durable claim: deletion before execution wins."""
     s = await service_setup()
     s.store.get_retry_job.side_effect = [s.job, None]
-    with pytest.raises(ServiceValidationError, match="Saved import not found"):
+    with pytest.raises(ServiceValidationError, match="^Saved import not found$"):
         await s.invoke(SERVICE_RETRY_JOB, job_id=s.job.id)
     assert s.store.get_retry_job.call_count == 2
     s.store.async_claim_retry.assert_not_awaited()
@@ -522,3 +526,70 @@ async def test_retry_preserves_nonempty_time_assumptions_and_route_disclosures(
     assert kwargs["routing_unresolved"] is True
     assert kwargs["activity_id"] == s.job.id
     assert kwargs["retry_claim"] == s.claimed.claim
+
+
+@pytest.mark.parametrize("kind,label,mime", [
+    ("image", "Image", "image/png"), ("pdf", "PDF", "application/pdf"),
+])
+async def test_replayed_attachment_keeps_safe_title_digest_and_exact_claim(
+    service_setup, monkeypatch, kind, label, mime,
+):
+    from contextlib import asynccontextmanager
+    from custom_components.daylight_calendar_import.sources import SourceDocument, SourceKind, SourceAttachment
+
+    digest = "a" * 64
+    filename = "b" * 32
+    job = saved_job(source_kind=kind, source_title="Private invitation",
+                    attachment_path=filename, attachment_sha256=digest,
+                    attachment_media_type=mime, attachment_size=4, attachment_in_ai=True)
+    s = await service_setup(job=job)
+    document = SourceDocument(
+        id="replayed", kind=SourceKind(kind), received_at=datetime.fromisoformat(job.received_at),
+        text=job.source_text, title=job.source_title, upstream_source_id=job.source_id,
+        attachments=(SourceAttachment(kind, mime, 4, "media-source://media_source/local/replay",
+                                      sha256=digest),),
+    )
+
+    @asynccontextmanager
+    async def replay(hass, current):
+        assert (hass, current) == (s.hass, job)
+        yield document
+
+    parsing = AsyncMock(return_value=ParseOutcome([draft()], []))
+    delete = AsyncMock()
+    monkeypatch.setattr("custom_components.daylight_calendar_import.async_replay_source", replay)
+    monkeypatch.setattr("custom_components.daylight_calendar_import._async_parse_source", parsing)
+    monkeypatch.setattr("custom_components.daylight_calendar_import.async_delete_saved", delete)
+    s.store.get_retry_job.side_effect = [job, job, None]
+    assert (await s.invoke(SERVICE_RETRY_JOB, job_id=job.id))["status"] == "pending_review"
+    kwargs = s.store.async_add.await_args.kwargs
+    assert kwargs["source_text"] == f"{job.source_text}\n\n{label} attachment (SHA-256: {digest})"
+    assert kwargs["source_title"] == "Private invitation"
+    assert kwargs["source_kind"] == kind
+    assert kwargs["retry_claim"] == s.claimed.claim
+    delete.assert_awaited_once_with(s.hass, filename)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+async def test_invalid_retained_attachment_pauses_exact_snapshot_without_claim(service_setup, monkeypatch, automatic):
+    from contextlib import asynccontextmanager
+    from custom_components.daylight_calendar_import.retry_spool import RetryAttachmentError
+
+    s = await service_setup()
+    s.hass.auth.user.is_active = True
+    s.store.async_pause_retry = AsyncMock()
+
+    @asynccontextmanager
+    async def replay(hass, current):
+        raise RetryAttachmentError("private file path")
+        yield  # pragma: no cover - async context manager must be a generator
+
+    monkeypatch.setattr("custom_components.daylight_calendar_import.async_replay_source", replay)
+    if automatic:
+        assert await s.store.retry_runtime._execute(s.job.id) == {"status": "paused", "job_id": s.job.id}
+    else:
+        with pytest.raises(ServiceValidationError, match=r"^The saved attachment is unavailable or failed validation\.$"):
+            await s.invoke(SERVICE_RETRY_JOB, job_id=s.job.id)
+    s.store.async_pause_retry.assert_awaited_once_with(s.job.id, expected_job=s.job)
+    s.store.async_claim_retry.assert_not_awaited()
+    s.store.async_add.assert_not_awaited()

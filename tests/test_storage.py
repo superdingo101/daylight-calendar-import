@@ -732,7 +732,7 @@ async def test_edit_event_rejects_missing_uncertain_or_duplicate(monkeypatch):
     }]}
     uncertain_store = make_store(monkeypatch, backend)
     await uncertain_store.async_load()
-    with pytest.raises(PendingEventEditError, match="Uncertain"):
+    with pytest.raises(PendingEventEditError, match="^Uncertain calendar write must be resolved before editing$"):
         await uncertain_store.async_edit_event(first.id, first.events[0].id, second_draft())
 
 
@@ -1063,7 +1063,7 @@ async def test_resolve_rejects_invalid_state_missing_ids_and_failed_save(monkeyp
     await store.async_load()
     event = item.events[0]
 
-    with pytest.raises(ValueError, match="invalid uncertain-write resolution"):
+    with pytest.raises(ValueError, match="^invalid uncertain-write resolution$"):
         await store.async_resolve_uncertain(item.id, event.id, "unknown")
     assert await store.async_resolve_uncertain("missing", event.id, "created") is False
     assert await store.async_resolve_uncertain(item.id, "missing", "created") is False
@@ -1075,7 +1075,7 @@ async def test_resolve_rejects_invalid_state_missing_ids_and_failed_save(monkeyp
 
     ready = make_store(monkeypatch, FakeStoreBackend(load_result={"items": [item.as_dict()]}))
     await ready.async_load()
-    with pytest.raises(PendingEventResolutionError, match="no uncertain"):
+    with pytest.raises(PendingEventResolutionError, match="^Event has no uncertain calendar write$"):
         await ready.async_resolve_uncertain(item.id, event.id, "created")
 
 
@@ -1754,6 +1754,9 @@ async def test_source_submission_claim_blocks_duplicate_before_parser(monkeypatc
     )
 
     assert activity_id is not None
+    record = store.get_activity(activity_id)
+    assert record["source_kind"] == "email"
+    assert record["source_title"] == "School notice"
     assert store.is_source_duplicate("<mail-1@example.test>") is True
     assert await store.async_begin_source_submission(
         source_id="<mail-1@example.test>", source_kind="email",
@@ -1863,7 +1866,7 @@ async def test_claim_cannot_be_finalized_with_different_source(monkeypatch):
     assert activity_id is not None
     saved_count = len(backend.saved)
 
-    with pytest.raises(ValueError, match="does not match claimed source"):
+    with pytest.raises(ValueError, match="^source_id does not match claimed source$"):
         await store.async_add(
             source_text="Friday at 5", events=[draft()],
             source_id="<different@example.test>", activity_id=activity_id,
@@ -2955,7 +2958,7 @@ async def test_terminal_source_failure_rejects_mismatched_claim(monkeypatch):
         source_title="Message",
     )
 
-    with pytest.raises(ValueError, match="source_id does not match claimed source"):
+    with pytest.raises(ValueError, match="^source_id does not match claimed source$"):
         await store.async_record_terminal_source_failure(
             activity_id,
             source_id="<other@example.test>",
@@ -3003,9 +3006,9 @@ async def test_routing_confirmation_is_durable_and_blocks_single_and_bulk_writes
     async def write(event):
         writes.append(event.id)
 
-    with pytest.raises(PendingEventEditError, match="Confirm the destination"):
+    with pytest.raises(PendingEventEditError, match="^Confirm the destination calendar in the event editor before approval$"):
         await store.async_approve_event(item.id, first.id, write)
-    with pytest.raises(PendingEventEditError, match="Confirm all event destinations"):
+    with pytest.raises(PendingEventEditError, match="^Confirm all event destinations in the editor before bulk approval$"):
         await store.async_process_events(item.id, write)
     assert writes == []
     assert await store.async_edit_event(item.id, first.id, draft()) == first
@@ -3022,7 +3025,7 @@ async def test_routing_confirmation_is_durable_and_blocks_single_and_bulk_writes
     assert restored.get_event(item.id, second.id).routing_unresolved
     await restored.async_approve_event(item.id, first.id, write)
     assert writes == [first.id]
-    with pytest.raises(PendingEventEditError, match="Confirm the destination"):
+    with pytest.raises(PendingEventEditError, match="^Confirm the destination calendar in the event editor before approval$"):
         await restored.async_approve_event(item.id, second.id, write)
 
 
@@ -3043,7 +3046,7 @@ async def test_bulk_route_preflight_refuses_mixed_events_before_first_side_effec
     async def write(event):
         writes.append(event.id)
 
-    with pytest.raises(PendingEventEditError, match="Confirm all event destinations"):
+    with pytest.raises(PendingEventEditError, match="^Confirm all event destinations in the editor before bulk approval$"):
         await store.async_process_events(item.id, write)
     assert writes == []
     assert store.get_event(item.id, second.id).routing_unresolved

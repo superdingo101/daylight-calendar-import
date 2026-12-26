@@ -147,7 +147,8 @@ def coverage(tests):
     try:
         # Dynamic pytest contexts require coverage\u0027s C tracer, not sys.monitoring.
         env = {**os.environ, "COVERAGE_CORE": "ctrace"}
-        subprocess.run([sys.executable, "-m", "pytest", "-q", "--cov=custom_components.daylight_calendar_import", "--cov-context=test", "--cov-report=", "--cov-fail-under=0", *tests], check=True, env=env)
+        # The merge-base checkout may not yet have the HA plugin exclusion.
+        subprocess.run([sys.executable, "-m", "pytest", "-p", "no:respx", "-q", "--cov=custom_components.daylight_calendar_import", "--cov-context=test", "--cov-report=", "--cov-fail-under=0", *tests], check=True, env=env)
         subprocess.run([sys.executable, "-m", "coverage", "json", "--show-contexts", "--fail-under=0", "-o", str(report)], check=True)
         data = json.loads(report.read_text())
         inclusive, executed, phases = report_modules(data)

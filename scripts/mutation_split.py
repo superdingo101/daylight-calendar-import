@@ -133,8 +133,7 @@ def verify_scoped_source(manifest: dict) -> None:
         config_sha = ms.sha256(ms.canonical({
             path: ms.sha256(backup.read_bytes() if path == "pyproject.toml"
                            else Path(path).read_bytes())
-            for path in ("pyproject.toml", "requirements_test.txt",
-                         "mutation-baseline.json")
+            for path in ms.config_paths()
         }))
         expected_checksum = ms.sha256(ms.canonical({
             key: value for key, value in manifest.items()
