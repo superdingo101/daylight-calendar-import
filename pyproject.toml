@@ -7,6 +7,8 @@ license = "MIT"
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+# HA’s official plugin provides its httpx alias; avoid the duplicate respx fixture.
+addopts = "-p no:respx"
 testpaths = ["tests"]
 pythonpath = ["."]
 

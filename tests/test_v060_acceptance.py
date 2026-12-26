@@ -9,10 +9,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from homeassistant.config_entries import ConfigEntryState
-try:
-    from pytest_homeassistant.common import MockConfigEntry
-except ModuleNotFoundError:
-    from pytest_homeassistant_custom_component.common import MockConfigEntry
+from tests.ha_compat import MockConfigEntry
 
 from custom_components.daylight_calendar_import.const import (
     ATTR_SOURCE_ID,

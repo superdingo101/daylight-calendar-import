@@ -1,0 +1,8 @@
+-r common.in
+homeassistant==2026.7.4
+pytest-homeassistant-custom-component==0.13.348
+home-assistant-frontend==20260624.6
+hassil==3.8.0
+home-assistant-intents==2026.6.24
+# Legacy framework patches recover_adapter; select the known-good dependency.
+habluetooth==7.2.1
