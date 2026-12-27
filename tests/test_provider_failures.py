@@ -175,6 +175,7 @@ async def test_explicit_entity_unavailable_skips_text_provider(monkeypatch):
     with pytest.raises(providers.ProviderError) as caught:
         await provider.async_parse(TextSourceAdapter().create("private"), reference_datetime="now", time_zone="UTC")
     assert caught.value.code == "provider_unavailable"
+    assert str(caught.value) == "Configured AI Task is temporarily unavailable"
     generate.assert_not_awaited()
 
 
@@ -591,3 +592,33 @@ def test_provider_failure_cause_walk_honors_sixteen_exception_limit():
     beyond_limit = RuntimeError("private outer wrapper")
     beyond_limit.__cause__ = at_limit
     assert classify_provider_failure(beyond_limit) == "provider_error"
+
+
+async def test_attachment_without_available_provider_has_exact_safe_diagnostic(monkeypatch):
+    from dataclasses import replace
+    from custom_components.daylight_calendar_import.sources import SourceAttachment
+
+    source = replace(TextSourceAdapter().create("Private event"), attachments=(
+        SourceAttachment(id="file", filename="image.png", media_type="image/png",
+                         size_bytes=1, content_ref="media-source://test/image.png"),
+    ))
+    provider = providers.AITaskParserProvider(object(), "ai_task.test")
+    generate = AsyncMock()
+    monkeypatch.setattr(providers.ai_task, "async_generate_data", generate)
+    with pytest.raises(providers.ProviderError) as error:
+        await provider.async_parse(source, reference_datetime="now", time_zone="UTC")
+    assert error.value.code == "provider_unavailable"
+    assert str(error.value) == "Configured AI Task is temporarily unavailable"
+    generate.assert_not_awaited()
+
+
+async def test_capabilities_discovery_sanitizes_provider_exception(monkeypatch):
+    provider = providers.AITaskParserProvider(object(), "ai_task.test")
+    def unavailable():
+        raise RuntimeError("private upstream secret")
+    monkeypatch.setattr(provider, "_entity", unavailable)
+    with pytest.raises(providers.ProviderError) as error:
+        _ = provider.capabilities
+    assert error.value.code == "provider_error"
+    assert str(error.value) == "AI Task capabilities could not be checked"
+    assert error.value.__suppress_context__ is True

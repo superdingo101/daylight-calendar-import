@@ -1,6 +1,8 @@
 """Committed conflict alerts are private, bounded per revision and race safe."""
 
 import asyncio
+import json
+from hashlib import sha256
 from dataclasses import replace
 from unittest.mock import AsyncMock
 
@@ -35,6 +37,9 @@ async def test_conflict_request_commits_without_changing_lifecycle(monkeypatch):
     assert request.event.type == "conflict_detected"
     assert request.import_id == identifier and request.event_id == event.id
     assert request.target == "notify.phone" and len(request.conflict_revision) == 64
+    expected_wire = json.dumps([event.as_dict(), ["calendar.family"]],
+                               sort_keys=True, separators=(",", ":")).encode()
+    assert request.conflict_revision == sha256(expected_wire).hexdigest()
     assert store.get_event(identifier, event.id) == event
     assert store.get_activity(identifier) == activity
     assert "Practice" not in str(request.as_dict()) + request.event.message
@@ -160,6 +165,9 @@ def test_conflict_revision_wire_projection_and_legacy_identity():
     revised = notification_record({"id": "i"}, {**transition, "conflict_revision": "a" * 64})
     assert revised.conflict_revision == "a" * 64
     assert revised.event.idempotency_key != legacy.event.idempotency_key
+    expected_wire = ('["i","conflict_detected","2026-10-11T00:00:00+00:00","e",'
+                     '{"conflict_revision":"' + "a" * 64 + '"}]').encode()
+    assert revised.event.idempotency_key == sha256(expected_wire).hexdigest()
     assert NotificationRecord.from_dict(revised.as_dict()) == revised
     assert notification_from_transition({"id": "i"}, {**transition, "conflict_revision": "bad"}) is None
 

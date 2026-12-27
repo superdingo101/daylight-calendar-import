@@ -405,6 +405,14 @@ def test_comparison_retains_timeout_score_semantics(comparison_evidence):
     assert ms.compare(ms.MANIFEST, aggregate, unsharded, Path("equivalence.json"))["equivalent"]
 
 
+def test_dependency_locks_are_part_of_manifest_identity(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    make(tmp_path, "requirements/ha-test.in", "pytest>=8")
+    make(tmp_path, "requirements/ha-test.txt", "pytest==9.2.0")
+    assert "requirements/ha-test.in" in ms.config_paths()
+    assert "requirements/ha-test.txt" in ms.config_paths()
+
+
 def test_workflow_target_and_comparison_contracts():
     import yaml
     root = Path(__file__).resolve().parents[1]
@@ -421,6 +429,13 @@ def test_workflow_target_and_comparison_contracts():
     assert workflow["concurrency"]["cancel-in-progress"] is False
     assert set(jobs["equivalence"]["needs"]) == {"plan", "aggregate", "unsharded"}
     assert "always()" in jobs["equivalence"]["if"]
+    plan_commands = [step.get("run", "") for step in jobs["plan"]["steps"]]
+    assert "pip install -r requirements_test.txt" in plan_commands
+    assert "python -m pip check" in plan_commands
+    assert plan_commands.index("pytest -q tests/framework_preflight.py") < next(
+        i for i, command in enumerate(plan_commands) if "mutation_shards plan" in command
+    )
+    assert jobs["shards"]["needs"] == "plan"
     for engine in ("shards", "unsharded"):
         assert jobs[engine]["container"]["image"] == "${{ needs.plan.outputs.execution_image }}"
         assert jobs[engine]["env"]["MUTATION_EXECUTION_IMAGE"] == jobs[engine]["container"]["image"]
@@ -430,6 +445,8 @@ def test_workflow_target_and_comparison_contracts():
         assert 'git config --global --add safe.directory "$GITHUB_WORKSPACE"' in commands
         assert "python -m pip install --upgrade pip" in commands
         assert "pip install -r requirements_test.txt" in commands
+        assert "python -m pip check" in commands
+        assert "pytest -q tests/framework_preflight.py" in commands
     assert jobs["plan"]["outputs"]["execution_image"] == "${{ steps.target.outputs.image }}"
     assert 'echo "image=$EXECUTION_IMAGE"' in target["run"]
     assert "@sha256:" in target["env"]["EXECUTION_IMAGE"]

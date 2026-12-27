@@ -6,7 +6,7 @@ offset, gate and persistence mutants cannot hide behind truthy/status checks.
 from dataclasses import replace
 from datetime import datetime
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock, call
 
 import pytest
 from hypothesis import given, settings, strategies as st
@@ -78,6 +78,9 @@ def test_airport_itinerary_two_actual_instant_and_zones():
         "2027-07-15T16:30:00-04:00",
     )
     assert (datetime.fromisoformat(event.end) - datetime.fromisoformat(event.start)).total_seconds() == 19800
+    assert event.location == "LAX → JFK"
+    assert event.temporal.reason == ""
+    assert event.temporal.source_evidence_id == ""
     assert (event.temporal.start_zone, event.temporal.end_zone,
             event.temporal.source, event.temporal.status) == (
         "America/Los_Angeles", "America/New_York", "airport", "resolved",
@@ -559,6 +562,7 @@ def test_dst_repeated_hour_requires_confirmation_and_unselected_fold_cannot_auto
     event, = parse_one(start_local="2027-11-07T01:15:00",
                        end_local="2027-11-07T01:45:00").events
     assert event.temporal.status == "confirmation_required"
+    assert event.temporal.reason == "Choose the first or second DST occurrence."
     with pytest.raises(ValueError, match="DST occurrence"):
         zones.confirm_zone(event.temporal, "America/Los_Angeles")
 
@@ -639,9 +643,9 @@ async def test_timezone_confirmation_gate_restarts_stale_clients_and_bulk(monkey
     item = (await store.async_add(source_text="source", events=[event])).pending
     original = item.events[0]
     writer = AsyncMock()
-    with pytest.raises(PendingEventEditError, match="Confirm the event timezone"):
+    with pytest.raises(PendingEventEditError, match="^Confirm the event timezone before approval$"):
         await store.async_approve_event(item.id, original.id, writer)
-    with pytest.raises(PendingEventEditError, match="Resolve all event timezones"):
+    with pytest.raises(PendingEventEditError, match="^Resolve all event timezones before bulk approval$"):
         await store.async_process_events(item.id, writer)
     writer.assert_not_awaited()
     confirmed = await store.async_confirm_timezone(
@@ -649,7 +653,7 @@ async def test_timezone_confirmation_gate_restarts_stale_clients_and_bulk(monkey
     )
     assert confirmed.draft.temporal.status == "resolved"
     assert confirmed.draft.start == "2027-12-25T18:00:00-08:00"
-    with pytest.raises(PendingEventEditError, match="Event changed"):
+    with pytest.raises(PendingEventEditError, match="^Event changed since it was loaded; refresh$"):
         await store.async_confirm_timezone(
             item.id, original.id, "America/New_York", expected_event=original,
         )
@@ -679,13 +683,14 @@ async def test_time_edit_does_not_clear_pending_timezone_gate(monkeypatch):
     )
     assert edited.draft.temporal.status == "confirmation_required"
     assert edited.draft.temporal.start_local == "2027-12-25T17:00:00"
-    with pytest.raises(PendingEventEditError, match="metadata cannot be edited"):
+    assert edited.draft.temporal.reason == "Edited times need timezone reconfirmation"
+    with pytest.raises(PendingEventEditError, match="^Timezone review metadata cannot be edited directly$"):
         await store.async_edit_event(
             pending.id, original.id, event,
             expected_event=edited,
         )
     writer = AsyncMock()
-    with pytest.raises(PendingEventEditError, match="Confirm the event timezone"):
+    with pytest.raises(PendingEventEditError, match="^Confirm the event timezone before approval$"):
         await store.async_approve_event(pending.id, original.id, writer)
     writer.assert_not_awaited()
 
@@ -830,7 +835,7 @@ def test_structured_source_keeps_explicit_event_location_text_and_null_timezone(
 def test_invalid_explicit_timezones_are_rejected_not_guessed(value):
     outcome = parse_one(explicit_timezone=value)
     assert not outcome.events
-    assert "invalid explicit timezone evidence" in outcome.warnings[0]
+    assert outcome.warnings == ["event 0 is invalid: invalid explicit timezone evidence"]
 
 
 @pytest.mark.parametrize("changes", [
@@ -846,7 +851,7 @@ def test_incomplete_timed_source_fails_closed_without_calendar_draft(changes):
 def test_structured_source_requires_configured_home_timezone():
     outcome = parser.parse_ai_data({"events": [structured()]}, time_zone=None)
     assert outcome.events == []
-    assert "Home Assistant time zone is unavailable" in outcome.warnings[0]
+    assert outcome.warnings == ["event 0 is invalid: Home Assistant time zone is unavailable"]
 
 
 def test_invalid_all_day_temporal_and_forged_temporal_are_rejected():
@@ -857,7 +862,7 @@ def test_invalid_all_day_temporal_and_forged_temporal_are_rejected():
         EventDraft.from_mapping(raw)
     raw = event.as_dict()
     raw.update(start="2027-12-25", end="2027-12-26", all_day=True)
-    with pytest.raises(DraftValidationError, match="all-day events cannot have"):
+    with pytest.raises(DraftValidationError, match="^all-day events cannot have temporal review state$"):
         EventDraft.from_mapping(raw)
 
 
@@ -871,7 +876,7 @@ async def test_store_confirm_timezone_missing_inflight_legacy_invalid_and_duplic
     ev = pending.events[0]
     assert await store.async_confirm_timezone("missing", ev.id, "America/Los_Angeles") is None
     assert await store.async_confirm_timezone(pending.id, "missing", "America/Los_Angeles") is None
-    with pytest.raises(PendingEventEditError, match="cannot be changed"):
+    with pytest.raises(PendingEventEditError, match="^Event cannot be changed during a calendar write$"):
         store._reprocessing.add(pending.id)
         try:
             await store.async_confirm_timezone(pending.id, ev.id, "America/Los_Angeles")
@@ -884,14 +889,14 @@ async def test_store_confirm_timezone_missing_inflight_legacy_invalid_and_duplic
     legacy = (await store.async_add(source_text="legacy", events=[
         replace(unresolved, title="Separate record", temporal=None),
     ])).pending
-    with pytest.raises(PendingEventEditError, match="no structured timezone evidence"):
+    with pytest.raises(PendingEventEditError, match="^Event has no structured timezone evidence$"):
         await store.async_confirm_timezone(legacy.id, legacy.events[0].id, "America/Los_Angeles")
 
     # Two candidates have different fingerprints while unresolved; once the
     # provisional instant becomes definitive, the duplicate is rejected.
     exact = replace(unresolved, temporal=None)
     other = (await store.async_add(source_text="completed", events=[exact])).pending
-    with pytest.raises(PendingEventEditError, match="duplicates a pending"):
+    with pytest.raises(PendingEventEditError, match="^Resolved event duplicates a pending or handled event$"):
         await store.async_confirm_timezone(pending.id, ev.id, "America/Los_Angeles")
     assert store.get_event(pending.id, ev.id) == ev
 
@@ -904,7 +909,7 @@ async def test_store_timed_to_all_day_conversion_cannot_bypass_gate(monkeypatch)
     previous = pending.events[0]
     all_day = replace(unresolved, start="2027-12-25", end="2027-12-26",
                       all_day=True, temporal=None)
-    with pytest.raises(PendingEventEditError, match="Confirm the timezone"):
+    with pytest.raises(PendingEventEditError, match="^Confirm the timezone before changing an unresolved event to all-day$"):
         await store.async_edit_event(pending.id, previous.id, all_day, expected_event=previous)
     confirmed = await store.async_confirm_timezone(pending.id, previous.id, "America/Los_Angeles")
     edited = await store.async_edit_event(pending.id, previous.id, all_day, expected_event=confirmed)
@@ -920,7 +925,7 @@ async def test_store_invalid_edit_clock_still_retains_original_pending_state(mon
     pending = (await store.async_add(source_text="source", events=[original])).pending
     ev = pending.events[0]
     draft = replace(original, start="2027-12-25 17:00:00-08:00", temporal=None)
-    with pytest.raises(PendingEventEditError, match="Invalid edited local clocks"):
+    with pytest.raises(PendingEventEditError, match="^Invalid edited local clocks$"):
         await store.async_edit_event(pending.id, ev.id, draft, expected_event=ev)
     assert store.get_event(pending.id, ev.id) == ev
 
@@ -1086,7 +1091,7 @@ def test_required_structured_clocks_cannot_be_half_present(missing_field):
 
 
 async def test_conflicting_location_or_partial_flight_is_blocked_at_calendar_write(monkeypatch):
-    from unittest.mock import AsyncMock
+    from unittest.mock import AsyncMock, Mock, call
     for event in (
         parse_one(
             start_location_type="city", start_location_value="Encinitas, CA",
@@ -1106,7 +1111,7 @@ async def test_conflicting_location_or_partial_flight_is_blocked_at_calendar_wri
         pending = (await store.async_add(source_text="source", events=[event])).pending
         assert pending is not None
         writer = AsyncMock()
-        with pytest.raises(PendingEventEditError, match="Confirm the event timezone"):
+        with pytest.raises(PendingEventEditError, match="^Confirm the event timezone before approval$"):
             await store.async_approve_event(
                 pending.id, pending.events[0].id, writer,
                 expected_event=pending.events[0],
@@ -1308,7 +1313,7 @@ async def test_printed_flight_conflict_cannot_write_until_reviewer_confirms(monk
     pending = (await store.async_add(source_text=source, events=[event])).pending
     original = pending.events[0]
     writer = AsyncMock()
-    with pytest.raises(PendingEventEditError, match="Confirm the event timezone"):
+    with pytest.raises(PendingEventEditError, match="^Confirm the event timezone before approval$"):
         await store.async_approve_event(
             pending.id, original.id, writer, expected_event=original,
         )
@@ -1362,7 +1367,7 @@ def test_printed_declaration_conflicting_with_ai_is_blocked():
     assert "conflicting timezones" in event.temporal.reason
 
 
-@pytest.mark.parametrize("abbreviation", ["CET", "EST", "MST", "HST"])
+@pytest.mark.parametrize("abbreviation", ["CET", "EET", "WET", "EST", "MST", "HST"])
 def test_zoneinfo_abbreviations_still_require_confirmation(abbreviation):
     event, = parse_one(explicit_timezone=abbreviation).events
     assert event.temporal.status == "confirmation_required"
@@ -1784,7 +1789,7 @@ async def test_final_temporal_fingerprint_prevents_duplicate_edits(monkeypatch):
     pending = (await store.async_add(source_text="source", events=[first, second])).pending
     a, b = pending.events
     assert event_fingerprint(a.draft) != event_fingerprint(b.draft)
-    with pytest.raises(PendingEventEditError, match="Edited event duplicates"):
+    with pytest.raises(PendingEventEditError, match="^Edited event duplicates a pending or handled event$"):
         await store.async_edit_event(
             pending.id, b.id, replace(b.draft, title="First", temporal=None),
             expected_event=b,
@@ -1809,7 +1814,7 @@ async def test_resolved_location_edit_requires_reconfirmation_before_write(monke
     assert edited.draft.temporal.reason == "Edited location needs timezone reconfirmation"
     assert edited.draft.temporal.start_local == draft.temporal.start_local
     writer = AsyncMock()
-    with pytest.raises(PendingEventEditError, match="Confirm the event timezone"):
+    with pytest.raises(PendingEventEditError, match="^Confirm the event timezone before approval$"):
         await store.async_approve_event(pending.id, edited.id, writer)
     writer.assert_not_awaited()
     confirmed = await store.async_confirm_timezone(
@@ -1835,7 +1840,7 @@ async def test_confirmation_with_unrepresentable_utc_instant_is_atomic(monkeypat
         )
     assert store.get_event(pending.id, original.id) == original
     writer = AsyncMock()
-    with pytest.raises(PendingEventEditError, match="Confirm the event timezone"):
+    with pytest.raises(PendingEventEditError, match="^Confirm the event timezone before approval$"):
         await store.async_approve_event(pending.id, original.id, writer)
     writer.assert_not_awaited()
 
@@ -1863,9 +1868,9 @@ async def test_route_context_blocks_missing_arrival_before_calendar_write(monkey
     item = (await store.async_add(source_text=source or title, events=[event])).pending
     original = item.events[0]
     writer = AsyncMock()
-    with pytest.raises(PendingEventEditError, match="Confirm the event timezone"):
+    with pytest.raises(PendingEventEditError, match="^Confirm the event timezone before approval$"):
         await store.async_approve_event(item.id, original.id, writer)
-    with pytest.raises(PendingEventEditError, match="Resolve all event timezones"):
+    with pytest.raises(PendingEventEditError, match="^Resolve all event timezones before bulk approval$"):
         await store.async_process_events(item.id, writer)
     writer.assert_not_awaited()
     with pytest.raises(PendingEventEditError, match="Confirm departure and arrival timezones independently"):
@@ -2095,7 +2100,7 @@ def test_preview_zone_matches_confirmation_for_summer_and_winter_flights():
             "end_abbreviation": "EDT" if date.endswith("07-10") else "EST",
             "duration_seconds": 19800,
         }
-        with pytest.raises(ValueError, match="Confirm departure and arrival timezones"):
+        with pytest.raises(ValueError, match="^Confirm departure and arrival timezones independently$"):
             zones.preview_zone(evidence, "America/Los_Angeles")
     assert zones.suggested_zone(replace(evidence, end_location_value=""), "end") is None
     assert zones.suggested_zone(replace(evidence, end_location_type="unknown"), "end") is None
@@ -2109,7 +2114,7 @@ def test_preview_zone_rejects_gap_and_requires_both_dst_occurrences():
         "America/Los_Angeles", "America/Los_Angeles",
         "ha_fallback", "confirmation_required",
     )
-    with pytest.raises(ValueError, match="Choose valid local times"):
+    with pytest.raises(ValueError, match="^Choose valid local times and DST occurrence in the editor$"):
         zones.preview_zone(fold, "America/Los_Angeles")
     result = zones.preview_zone(
         fold, "America/Los_Angeles", start_occurrence="first",
@@ -2122,7 +2127,7 @@ def test_preview_zone_rejects_gap_and_requires_both_dst_occurrences():
     assert result["end_abbreviation"] == "PST"
     gap = replace(fold, start_local="2027-03-14T02:15:00",
                   end_local="2027-03-14T03:30:00")
-    with pytest.raises(ValueError, match="Choose valid local times"):
+    with pytest.raises(ValueError, match="^Choose valid local times and DST occurrence in the editor$"):
         zones.preview_zone(gap, "America/Los_Angeles")
     with pytest.raises(ValueError, match="unknown timezone name"):
         zones.preview_zone(fold, "Imaginary/Nowhere")
@@ -2157,3 +2162,252 @@ def test_endpoint_identity_uses_conservative_shared_normalization():
     same = replace(evidence, end_location_value="  HAUPTSTRASSE 1, BERLIN\t")
     assert zones.needs_end_timezone(same) is False
     assert zones.preview_zone(same, "Europe/Berlin")["end_zone"] == "Europe/Berlin"
+
+
+@pytest.mark.parametrize("value,canonical,seconds", [
+    ("UTC", "UTC", 0), ("GMT", "UTC", 0), ("Z", "UTC", 0),
+    ("GMT+23:59", "UTC+23:59", 86340),
+    ("UTC-23:59", "UTC-23:59", -86340),
+    ("UTC+12:45", "UTC+12:45", 45900),
+])
+def test_fixed_offset_boundaries_and_spellings(value, canonical, seconds):
+    assert zones._fixed_zone(value) == canonical
+    assert zones._zone(value).utcoffset(None).total_seconds() == seconds
+
+
+@pytest.mark.parametrize("value,message", [
+    (None, "invalid timezone name"), ("", "invalid timezone name"),
+    ("A" * 129, "invalid timezone name"), ("A" * 128, "unknown timezone name"),
+    ("../UTC", "invalid timezone name"), ("Invalid/Zone", "unknown timezone name"),
+])
+def test_invalid_zone_diagnostics_are_distinct(value, message):
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        zones._zone(value)
+
+
+@pytest.mark.parametrize("value,message", [
+    (None, "invalid local date/time"), ("not a clock", "invalid local date/time"),
+    ("2026-12-25T18:00:00+00:00", "local date/time must not include a timezone"),
+])
+def test_invalid_local_clock_diagnostics(value, message):
+    with pytest.raises(ValueError, match=f"^{message}$"):
+        zones._local(value)
+
+
+@pytest.mark.parametrize("airport,expected", [
+    ("lax", "America/Los_Angeles"), ("John F Kennedy (jfk)", "America/New_York"),
+    ("klax", "America/Los_Angeles"), ("Heathrow (egll)", "Europe/London"),
+])
+def test_airport_lowercase_and_icao_are_explicit_identifiers(airport, expected):
+    assert zones._airport_zone(airport) == expected
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Departure: Los Angeles (lax)\nArrival: New York (jfk)", ("LAX", "JFK")),
+    ("Departure: LAX\nArrival: JFK", ("LAX", "JFK")),
+    ("Departure: LAX\nArrival: JFK\nArrival: LHR", None),
+    ("Departure: LAX\nDeparture: SFO\nArrival: JFK", None),
+    ("Arrival: JFK", None),
+])
+def test_only_one_labeled_departure_and_arrival_is_associated(text, expected):
+    assert zones._labeled_flight_airports(text) == expected
+    assert zones._SourceEvidence.collect(text, True).flight == expected
+    assert zones._SourceEvidence.collect(text, False).flight is None
+
+
+@pytest.mark.parametrize("lat,lon", [(-90, 0), (90, 0), (0, -180), (0, 180)])
+def test_coordinate_search_accepts_closed_geographic_boundaries(monkeypatch, lat, lon):
+    finder = SimpleNamespace(timezone_at=Mock(return_value="Etc/UTC"))
+    monkeypatch.setattr(zones, "_finder", lambda: finder)
+    assert zones._coordinates_zone(lat, lon) == "Etc/UTC"
+    finder.timezone_at.assert_called_once_with(lat=float(lat), lng=float(lon))
+
+
+def test_postal_coordinates_and_city_fallback_with_both_dataset_shapes(monkeypatch):
+    import zipcodes
+
+    entries = [
+        {"lat": 32.75, "long": -117.2, "city": "San Diego", "state": "CA"},
+        {"latitude": 32.8, "longitude": -117.1, "city": "San Diego", "state": "CA"},
+        {"city": "San Diego", "state": "CA"},
+        {},
+    ]
+    matching = Mock(return_value=entries)
+    coordinates = Mock(side_effect=lambda lat, lon: "America/Los_Angeles" if lat is not None and lon is not None else None)
+    cities = Mock(side_effect=lambda city, state, country: "America/Los_Angeles" if (city, state, country) == ("San Diego", "CA", "US") else None)
+    monkeypatch.setattr(zipcodes, "matching", matching)
+    monkeypatch.setattr(zones, "_coordinates_zone", coordinates)
+    monkeypatch.setattr(zones, "_city_zone", cities)
+    assert zones._place_zone("postal_code", "92101, usa") == "America/Los_Angeles"
+    matching.assert_called_once_with("92101")
+    assert coordinates.call_args_list == [call(32.75, -117.2), call(32.8, -117.1), call(None, None), call(None, None)]
+    assert cities.call_args_list == [call("San Diego", "CA", "US"), call("", "", "US")]
+
+
+@pytest.mark.parametrize("kind,value,expected", [
+    ("address", "Heathrow Airport (EGLL)", "Europe/London"),
+    ("city", "San Diego, CA, US", "America/Los_Angeles"),
+    ("venue", "San Diego, CA, US", "America/Los_Angeles"),
+])
+def test_geographic_kind_routes_to_correct_resolver(kind, value, expected):
+    assert zones._place_zone(kind, value) == expected
+
+
+def test_source_claim_identity_uses_stable_utf8_canonical_wire_format():
+    from hashlib import sha256
+
+    evidence = zones._SourceEvidence.collect(
+        "Location:  Café  Münchner\nTime zone: GMT\nLAX to JFK", False,
+    )
+    wire = '[["café münchner"],["GMT"],[["LAX","JFK"]],null]'.encode()
+    assert evidence.identity() == sha256(wire).hexdigest()
+    assert evidence.venue is None
+    assert evidence.has_unassociated_zone is True
+
+
+def test_temporal_metadata_legacy_defaults_and_validation():
+    required = {
+        "start_local": "2027-12-25T18:00:00", "end_local": "2027-12-25T20:00:00",
+        "start_zone": "UTC", "end_zone": "UTC", "source": "explicit",
+        "status": "resolved", "reason": "x" * 256,
+    }
+    evidence = zones.TemporalEvidence.from_dict(required)
+    assert evidence.start_location_type == evidence.end_location_type == "unknown"
+    assert evidence.travel_incomplete is False
+    assert evidence.source_evidence_id == ""
+    for changes, message in [
+        ({"extra": "bad"}, "invalid temporal review data"),
+        ({"reason": "x" * 257}, "invalid temporal review fields"),
+        ({"travel_incomplete": 1}, "invalid temporal review fields"),
+        ({"source_evidence_id": "invalid"}, "invalid source evidence identity"),
+        ({"source": "invalid"}, "invalid timezone source"),
+        ({"status": "invalid"}, "invalid timezone status"),
+        ({"start_location_type": "invalid"}, "invalid persisted location type"),
+        ({"end_location_type": "invalid"}, "invalid persisted location type"),
+    ]:
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            zones.TemporalEvidence.from_dict({**required, **changes})
+
+
+def test_endpoint_evidence_defaults_and_bounds():
+    assert zones._EndpointEvidence.from_raw({}, "end") == zones._EndpointEvidence("unknown", "")
+    assert zones._EndpointEvidence.from_raw({"end_location_value": "x" * 256}, "end").value == "x" * 256
+    for raw, message in [
+        ({"end_location_type": "invalid"}, "invalid location type"),
+        ({"end_location_value": "x" * 257}, "invalid location evidence"),
+        ({"end_location_value": 1}, "invalid location evidence"),
+    ]:
+        with pytest.raises(ValueError, match=f"^{message}$"):
+            zones._EndpointEvidence.from_raw(raw, "end")
+    assert zones._EndpointEvidence("virtual", "").resolve("UTC") == ("UTC", "ha_fallback", False)
+
+
+def test_ambiguous_end_clock_selects_shortest_positive_range():
+    start = datetime.fromisoformat("2027-11-07T01:45:00")
+    end = datetime.fromisoformat("2027-11-07T01:15:00")
+    assert zones._range_for_wall(start, end, "America/New_York", "America/New_York") == (
+        "2027-11-07T01:45:00-04:00", "2027-11-07T01:15:00-05:00", True, False,
+    )
+    start = datetime.fromisoformat("2027-11-07T00:45:00")
+    assert zones._range_for_wall(start, end, "America/New_York", "America/New_York") == (
+        "2027-11-07T00:45:00-04:00", "2027-11-07T01:15:00-04:00", True, False,
+    )
+    with pytest.raises(ValueError, match="^Invalid DST occurrence$"):
+        zones._range_for_wall(start, end, "America/New_York", "America/New_York", "second")
+    with pytest.raises(ValueError, match="^end must be after start$"):
+        zones._range_for_wall(start, start, "America/New_York", "America/New_York")
+
+
+@pytest.mark.parametrize("abbreviation", ["PST", "PDT", "CST", "CDT", "EDT", "MDT", "BST", "IST", "JST", "AEST", "AEDT"])
+def test_printed_abbreviations_never_authorize_automatic_timezone_choice(abbreviation):
+    raw, evidence = zones.normalize_structured_event(
+        structured(explicit_timezone=abbreviation), "America/Los_Angeles",
+    )
+    assert evidence.status == "confirmation_required"
+    assert evidence.explicit_timezone == abbreviation
+    assert evidence.start_zone == evidence.end_zone == "America/Los_Angeles"
+    assert raw["start"] == "2027-12-25T18:00:00-08:00"
+
+
+def test_confirming_distinct_endpoints_replaces_original_provisional_zones_and_reason():
+    evidence = zones.TemporalEvidence(
+        "2027-12-25T18:00:00", "2027-12-25T20:00:00",
+        "America/Los_Angeles", "America/Los_Angeles", "ha_fallback",
+        "confirmation_required", "Unverified endpoints", travel_incomplete=True,
+    )
+    a, b, confirmed = zones.confirm_zone(evidence, "America/New_York", "America/Chicago")
+    assert (a, b) == ("2027-12-25T18:00:00-05:00", "2027-12-25T20:00:00-06:00")
+    assert confirmed == replace(evidence, start_zone="America/New_York", end_zone="America/Chicago",
+                                status="resolved", source="user", reason="")
+
+
+@pytest.mark.parametrize("start_kind,end_kind,start_value,end_value,expected", [
+    ("virtual", "airport", "", "LAX", True),
+    ("unknown", "airport", "Private meeting", "LAX", True),
+    ("airport", "virtual", "LAX", "Online", True),
+    ("airport", "unknown", "LAX", "Unverified destination", True),
+])
+def test_unverified_endpoints_never_satisfy_travel_requirements(start_kind, end_kind, start_value, end_value, expected):
+    raw = structured(title="Flight", start_location_type=start_kind, end_location_type=end_kind,
+                     start_location_value=start_value, end_location_value=end_value)
+    geo = zones._collect_geography(raw, zones._SourceEvidence.collect("", True))
+    assert geo.travel_incomplete is expected
+
+
+def test_unassociated_route_title_cannot_be_replaced_by_unrelated_source_text():
+    raw = structured(title="LAX to JFK", start_location_type="airport", start_location_value="LAX",
+                     end_location_type="airport", end_location_value="LHR")
+    for scoped in (True, False):
+        _, evidence = zones.normalize_structured_event(raw, "UTC", "Travel itinerary", event_scoped=scoped)
+        assert evidence.status == "confirmation_required"
+        assert evidence.reason == "Location evidence conflicts; confirm the event timezone."
+
+
+def test_printed_labeled_flight_allows_matching_airports_but_not_conflicting_claims():
+    text = "Departure: Los Angeles (lax)\nArrival: New York (jfk)"
+    raw = structured(title="Flight", start_location_type="airport", start_location_value="lax",
+                     end_location_type="airport", end_location_value="jfk")
+    geo = zones._collect_geography(raw, zones._SourceEvidence.collect(text, True))
+    assert geo.start.value == "LAX"
+    assert geo.end.value == "JFK"
+    assert geo.conflict is False
+    raw["end_location_value"] = "LHR"
+    geo = zones._collect_geography(raw, zones._SourceEvidence.collect(text, True))
+    assert geo.conflict is True
+    assert geo.end.value == "LHR"
+
+
+def test_preview_uses_utc_even_when_host_timezone_differs(monkeypatch):
+    import time
+    if not hasattr(time, "tzset"):
+        pytest.fail("Linux test profile must support tzset")
+    evidence = zones.TemporalEvidence(
+        "2027-12-25T18:00:00", "2027-12-25T20:00:00", "UTC", "UTC",
+        "ha_fallback", "confirmation_required", "Check zone",
+    )
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setenv("TZ", "America/Chicago")
+            time.tzset()
+            preview = zones.preview_zone(evidence, "America/New_York")
+            assert preview["start_utc"] == "2027-12-25T23:00:00+00:00"
+            assert preview["end_utc"] == "2027-12-26T01:00:00+00:00"
+    finally:
+        time.tzset()
+
+
+async def test_timezone_confirmation_changes_only_selected_sibling_and_remains_durable(monkeypatch):
+    backend = _Backend()
+    store = _store(monkeypatch, backend)
+    await store.async_load()
+    first, = parse_one(title="First", start_location_type="venue", start_location_value="Unknown hall").events
+    second = replace(first, title="Sibling")
+    item = (await store.async_add(source_text="two events", events=[first, second])).pending
+    selected, sibling = item.events
+    confirmed = await store.async_confirm_timezone(item.id, selected.id, "America/New_York", expected_event=selected)
+    assert confirmed.id == selected.id
+    assert confirmed.draft.temporal.status == "resolved"
+    assert store.get(item.id).events == (confirmed, sibling)
+    restarted = _store(monkeypatch, backend)
+    await restarted.async_load()
+    assert restarted.get(item.id).events == (confirmed, sibling)

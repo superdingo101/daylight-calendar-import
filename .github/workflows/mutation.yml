@@ -45,7 +45,9 @@ jobs:
         with:
           python-version: "3.14"
           cache: pip
-          cache-dependency-path: requirements_test.txt
+          cache-dependency-path: |
+            requirements_test.txt
+            requirements/*.txt
       - if: steps.preview.outputs.needs_coverage == 'true'
         run: python -m pip install --upgrade pip
       - if: steps.preview.outputs.needs_coverage == 'true'

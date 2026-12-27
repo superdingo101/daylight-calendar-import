@@ -88,6 +88,13 @@ def source_paths() -> list[str]:
     return sorted(files)
 
 
+def config_paths() -> list[str]:
+    """Include version-specific dependency inputs and exact resolved locks."""
+    return ["pyproject.toml", "requirements_test.txt", "mutation-baseline.json",
+            *(str(p) for p in sorted(Path("requirements").glob("*.in"))),
+            *(str(p) for p in sorted(Path("requirements").glob("*.txt")))]
+
+
 def create_manifest(sha: str, count: int = SHARDS) -> dict:
     if count == 12:
         from scripts.mutation_split import split_manifest
@@ -116,7 +123,7 @@ def create_manifest(sha: str, count: int = SHARDS) -> dict:
     }))
     config_fingerprint = sha256(canonical({
         p: sha256(Path(p).read_bytes())
-        for p in ("pyproject.toml", "requirements_test.txt", "mutation-baseline.json")
+        for p in config_paths()
     }))
     manifest = {
         "schema": SCHEMA, "target_sha": sha, "source_sha256": source_fingerprint,

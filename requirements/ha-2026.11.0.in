@@ -1,0 +1,7 @@
+-r common.in
+homeassistant==2026.11.0
+pytest-homeassistant[bluetooth]==2026.11.0
+home-assistant-frontend==20261028.4
+hassil==3.12.1
+gazetteer-matcher==1.1.0
+home-assistant-intents==2026.9.17

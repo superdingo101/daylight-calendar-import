@@ -1570,3 +1570,11 @@ async def test_validate_seen_capability_rejects_advertised_permanentflags_withou
 
     assert client.logout_calls == 1
     assert client.abort_calls == 0
+
+
+def test_seen_capability_rejects_failed_or_malformed_mailbox_response():
+    with pytest.raises(DirectImapMailboxError, match="^IMAP mailbox selection failed$"):
+        direct_imap_module._validate_seen_write_capability(_no(b"private rejection"))
+    with pytest.raises(DirectImapProtocolError) as failure:
+        direct_imap_module._validate_seen_write_capability(_ok(None))
+    assert str(failure.value) == direct_imap_module._ERR_MAILBOX_DATA

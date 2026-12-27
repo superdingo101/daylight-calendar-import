@@ -76,7 +76,7 @@ def test_email_attachment_only_subject_can_route_without_adding_text():
 
 
 def test_invalid_default_calendar_fails_closed():
-    with pytest.raises(ValueError, match="Default calendar"):
+    with pytest.raises(ValueError, match="^Default calendar must be a writable calendar$"):
         plan(TextSourceAdapter().create("Practice"),
              default="calendar.private")
 

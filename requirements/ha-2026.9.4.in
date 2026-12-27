@@ -1,0 +1,9 @@
+-r common.in
+homeassistant==2026.9.4
+pytest-homeassistant-custom-component==0.13.367
+home-assistant-frontend==20260826.7
+hassil==3.12.1
+gazetteer-matcher==1.1.0
+home-assistant-intents==2026.9.17
+# Match HA 2026.9.4 Bluetooth manifest; legacy fixture patches recover_adapter.
+habluetooth==6.26.11

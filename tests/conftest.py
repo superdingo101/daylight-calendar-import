@@ -1,11 +1,13 @@
 """Shared pytest fixtures."""
 
 from hashlib import sha256
-from importlib.util import find_spec
 from unittest.mock import Mock
 
 import pytest
 from homeassistant.core import HomeAssistant
+
+from tests.ha_compat import OFFICIAL_FRAMEWORK
+from tests.mutation_compat import pytest_collection_modifyitems  # noqa: F401
 
 import custom_components.daylight_calendar_import.retry_scheduler as retry_scheduler
 
@@ -48,7 +50,7 @@ def auto_enable_custom_integrations(enable_custom_integrations):
 # files with that plugin so restart and corruption tests exercise the same
 # on-disk boundary as production instead of an incompatible in-memory shim.
 # Older HA fixture packages retain their existing mock-storage behavior.
-if find_spec("pytest_homeassistant") is not None:
+if OFFICIAL_FRAMEWORK:
 
     @pytest.fixture
     def hass_storage():

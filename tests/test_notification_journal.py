@@ -131,3 +131,12 @@ def test_calendar_notification_record_keeps_event_identity():
     assert request is not None
     assert request.event_id == "calendar-event-1"
     assert request.event.event_id == "calendar-event-1"
+
+
+def test_terminal_notification_timestamp_requires_explicit_offset():
+    raw = record().as_dict()
+    raw.update(status="sent", terminal_at="2026-12-25T18:00:00")
+    with pytest.raises(ValueError, match="^Notification terminal time must include a timezone$"):
+        NotificationRecord.from_dict(raw)
+    raw["terminal_at"] = "2026-12-25T18:00:00+00:00"
+    assert NotificationRecord.from_dict(raw).terminal_at == raw["terminal_at"]

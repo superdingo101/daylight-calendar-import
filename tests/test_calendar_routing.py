@@ -23,12 +23,14 @@ def test_route_normalizes_exact_alias_without_fuzzy_matching():
 def test_no_directive_preserves_evidence():
     result = route(subject="School newsletter", body="A school calendar update\n")
     assert result.result.status == "none"
+    assert result.subject_consumed is False
     assert result.body == "A school calendar update\n"
 
 
 def test_subject_is_control_and_same_hint_repeated_is_ok():
     result = route(subject="Calendar: Kids", body="Calendar: kids\nA game\n")
     assert result.result.status == "resolved"
+    assert result.subject_consumed is True
     assert result.body == "A game\n"
 
 
@@ -145,3 +147,13 @@ def test_control_only_directives_preserve_whitespace_and_quoted_history():
 
 def test_routing_normalization_preserves_single_space_for_multiword_aliases():
     assert normalize_alias("  My    ＫＩＤＳ   ") == "my kids"
+
+
+def test_no_route_and_route_without_subject_have_boolean_consumption_flag():
+    absent = route(body="Practice")
+    assert absent.subject_consumed is False
+    assert absent.result.status == "none"
+    only_body = route(body="Calendar: kids\r\nXylophone practice\r\n")
+    assert only_body.subject_consumed is False
+    assert only_body.body == "Xylophone practice\r\n"
+    assert only_body.result.status == "resolved"

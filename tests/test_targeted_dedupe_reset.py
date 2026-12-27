@@ -237,7 +237,7 @@ async def test_busy_submission_source_stays_protected_until_parser_exits(monkeyp
     first = asyncio.create_task(handler(call()))
     try:
         await entered.wait()
-        with pytest.raises(ServiceValidationError, match='still processing'):
+        with pytest.raises(ServiceValidationError, match='^This submission is still processing; wait and check activity before retrying$'):
             await handler(call())
         assert calls == 1
         # A rejected retry must not clear the original request's protection.
@@ -283,7 +283,7 @@ async def test_service_rejects_utc_fingerprint_overflow_without_reset(monkeypatc
     handler = hass.services.handlers[(DOMAIN, SERVICE_RESET_DEDUPLICATION)][0]
     call = SimpleNamespace(data={'event': boundary}, context=Context(user_id='user'))
 
-    with pytest.raises(ServiceValidationError, match='Invalid event draft for deduplication reset') as error:
+    with pytest.raises(ServiceValidationError, match='^Invalid event draft for deduplication reset$') as error:
         await handler(call)
     assert isinstance(error.value.__cause__, OverflowError)
     assert store._seen_source_fingerprints == sources
@@ -315,7 +315,7 @@ async def test_service_rejects_overflowing_confidence_after_authorization_withou
     with pytest.raises(Unauthorized):
         await handler(call)
     permissions.allowed = True
-    with pytest.raises(ServiceValidationError, match='Invalid event draft for deduplication reset'):
+    with pytest.raises(ServiceValidationError, match='^Invalid event draft for deduplication reset$'):
         await handler(call)
     assert store._seen_source_fingerprints == sources
     assert store._seen_event_fingerprints == events

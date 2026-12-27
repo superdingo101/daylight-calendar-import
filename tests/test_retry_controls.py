@@ -25,7 +25,7 @@ async def test_retry_claim_is_single_owner_and_cancel_blocks_late_commit(monkeyp
     cancelled = await store.async_cancel_retry(job_id)
     assert cancelled.state == "cancelled"
     assert cancelled.claim is None
-    with pytest.raises(RetryJobConflict, match="cancelled"):
+    with pytest.raises(RetryJobConflict, match="^Retry was cancelled or superseded$"):
         await store.async_add(
             source_text=claimed.source_text, events=[draft()], source_id=claimed.source_id,
             activity_id=job_id, retry_claim=claimed.claim,
@@ -52,7 +52,7 @@ async def test_deleted_retry_source_blocks_late_response(monkeypatch):
     claimed = store.get_retry_job(job_id)
     assert await store.async_delete_retry(job_id)
     assert not await store.async_delete_retry(job_id)
-    with pytest.raises(RetryJobConflict, match="superseded"):
+    with pytest.raises(RetryJobConflict, match="^Retry was cancelled or superseded$"):
         await store.async_add(
             source_text=claimed.source_text, events=[draft()], source_id=claimed.source_id,
             activity_id=job_id, retry_claim=claimed.claim,
